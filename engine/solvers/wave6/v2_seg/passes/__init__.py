@@ -1,0 +1,74 @@
+# Copyright 2026 Mesh2BRep Studio Contributors
+# Licensed under the Apache License, Version 2.0
+"""Registry of modular Stage 1 SegAtomicPass operators for `v2_seg`."""
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from .anti_strip_shredding_pass import AntiStripShreddingPass
+from .base import (
+    SegAtomicPass,
+    SegPassContext,
+    SegPassExecutionRecord,
+    SegPassRegistry,
+    extract_seg_feature_tags,
+)
+from .coaxial_meridian_split_pass import CoaxialMeridianSplitPass
+from .coaxial_narrow_arc_cone_pass import CoaxialNarrowArcConePass
+from .core_pipeline_passes import (
+    CompositeVsaDecomposePass,
+    HierarchicalMergePass,
+    StrictFinalizeAndGuardPass,
+)
+from .fast_single_primitive_pass import FastSinglePrimitivePass
+from .residual_strip_pass import ResidualStripPass
+from .anchored_quad_pass import AnchoredQuadPass
+
+
+def create_default_seg_registry(extra_passes: list[Any] | None = None) -> SegPassRegistry:
+    """Create the default Stage 1 SegAtomicPass registry.
+
+    Toggle individual passes via `WAVE6_SEG_DISABLED_PASSES` (comma-separated pass names)
+    for instant A/B ablation without editing core segmentation code.
+    """
+    reg = SegPassRegistry()
+    disabled = {
+        s.strip()
+        for s in os.environ.get("WAVE6_SEG_DISABLED_PASSES", "").split(",")
+        if s.strip()
+    }
+    builtin = (
+        FastSinglePrimitivePass(),
+        CoaxialMeridianSplitPass(),
+        CoaxialNarrowArcConePass(),
+        CompositeVsaDecomposePass(),
+        AntiStripShreddingPass(),
+        HierarchicalMergePass(),
+        StrictFinalizeAndGuardPass(),
+        AnchoredQuadPass(),
+        ResidualStripPass(),
+    )
+    for ep in (*builtin, *(extra_passes or [])):
+        if str(getattr(ep, "name", "")) not in disabled:
+            reg.register(ep)
+    return reg
+
+
+__all__ = [
+    "AnchoredQuadPass",
+    "AntiStripShreddingPass",
+    "CoaxialMeridianSplitPass",
+    "CoaxialNarrowArcConePass",
+    "CompositeVsaDecomposePass",
+    "FastSinglePrimitivePass",
+    "HierarchicalMergePass",
+    "ResidualStripPass",
+    "SegAtomicPass",
+    "SegPassContext",
+    "SegPassExecutionRecord",
+    "SegPassRegistry",
+    "StrictFinalizeAndGuardPass",
+    "create_default_seg_registry",
+    "extract_seg_feature_tags",
+]

@@ -1,0 +1,253 @@
+import type { FactNode, HealthInfo, JobsSnapshot, MeshPayload, NeuralModelPack, PartRecord, QualityReport, VisualTicket } from "./types";
+
+let ENGINE_BASE = "http://127.0.0.1:18765";
+
+export async function initEngineBase(): Promise<string> {
+  // 1. Inside Tauri v2 shell, query the dynamically assigned loopback port from Rust!
+  const w = window as any;
+  const invokeFn = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+  if (typeof invokeFn === "function") {
+    try {
+      const url: string = await invokeFn("get_engine_url");
+      if (url && url.startsWith("http://127.0.0.1:")) {
+        ENGINE_BASE = url;
+        return ENGINE_BASE;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  // 2. When served directly from the Python engine static dir on 127.0.0.1
+  if (window.location.hostname === "127.0.0.1" && window.location.port && window.location.port !== "1420") {
+    ENGINE_BASE = window.location.origin;
+  }
+  return ENGINE_BASE;
+}
+
+export function getEngineBase(): string {
+  return ENGINE_BASE;
+}
+
+export function fileUrl(absPath: string, download = false): string {
+  if (!absPath) return "";
+  const q = new URLSearchParams({ path: absPath });
+  if (download) q.set("download", "1");
+  return `${ENGINE_BASE}/api/files?${q.toString()}`;
+}
+
+export async function exportLocalFile(
+  absPath: string,
+  suggestedName?: string
+): Promise<{ status: "saved" | "cancelled"; path?: string }> {
+  if (!absPath) throw new Error("没有可导出的文件");
+  const fallbackName = suggestedName || absPath.split(/[\\/]/).pop() || "export.step";
+  const w = window as any;
+  const invokeFn = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+
+  // 1. Inside Tauri v2 desktop app: open native Windows "Save As" dialog and copy file directly!
+  if (typeof invokeFn === "function") {
+    const res: string = await invokeFn("export_file_dialog", {
+      srcPath: absPath,
+      suggestedName: fallbackName,
+    });
+    if (res === "cancelled") {
+      return { status: "cancelled" };
+    }
+    return { status: "saved", path: res };
+  }
+
+  // 2. Standalone browser fallback: fetch Blob and trigger <a download>
+  const resp = await fetch(fileUrl(absPath, true));
+  if (!resp.ok) throw new Error(`下载失败 (HTTP ${resp.status})`);
+  const blob = await resp.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = fallbackName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+  return { status: "saved", path: fallbackName };
+}
+
+async function reqJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${ENGINE_BASE}${path}`, init);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () => reqJson<HealthInfo>("/api/health"),
+  listParts: () => reqJson<{ parts: PartRecord[] }>("/api/parts"),
+  generateSynthetic: () =>
+    reqJson<{ parts: PartRecord[] }>("/api/parts/generate-synthetic", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }),
+  importStlPath: (stl_path: string) =>
+    reqJson<{ part: PartRecord }>("/api/parts/import-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stl_path }),
+    }),
+  uploadFile: async (file: File, kind: "stl" | "step" | "model", extra?: Record<string, string>) => {
+    const q = new URLSearchParams({ kind, filename: file.name, ...(extra || {}) });
+    const buf = await file.arrayBuffer();
+    const res = await fetch(`${ENGINE_BASE}/api/upload?${q.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(file.name) },
+      body: buf,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error || `Upload failed (${res.status})`);
+    return data;
+  },
+  runPipeline: (payload: {
+    part_id: string;
+    stages?: string[];
+    parent_seg_id?: string;
+    parent_brep_id?: string;
+    label?: string;
+    options?: Record<string, any>;
+    pin_step?: boolean;
+  }) =>
+    reqJson<{ part_id: string; seg_node?: FactNode; brep_node?: FactNode; verify_node?: FactNode }>("/api/pipeline/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  startJob: (payload: {
+    part_id: string;
+    stages?: string[];
+    parent_seg_id?: string;
+    parent_brep_id?: string;
+    label?: string;
+    options?: Record<string, any>;
+    pin_step?: boolean;
+  }) =>
+    reqJson<{ job_id: string; status: string; part_id: string; part_name: string }>("/api/jobs/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  getJobStatus: (since_id = 0) =>
+    reqJson<JobsSnapshot>(since_id > 0 ? `/api/jobs/status?since_id=${since_id}` : "/api/jobs/status"),
+  clearJobLogs: () =>
+    reqJson<{ ok: boolean }>("/api/jobs/clear-logs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }),
+  deletePart: (part_id: string) =>
+    reqJson<{ ok: boolean; deleted: string; display_name: string }>(`/api/parts/${encodeURIComponent(part_id)}`, {
+      method: "DELETE",
+    }),
+  getQualityReport: (part_id: string) =>
+    reqJson<QualityReport>(`/api/parts/${encodeURIComponent(part_id)}/quality-report`),
+  importExistingStep: (payload: {
+    part_id: string;
+    step_path: string;
+    label: string;
+    eval_json_path?: string;
+    code_sha?: string;
+  }) =>
+    reqJson<{ brep_node: FactNode; verify_node?: FactNode }>("/api/artifacts/import-step", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  getFactGraph: (part_id?: string) =>
+    reqJson<{ nodes: FactNode[]; edges: { from: string; to: string; stale: boolean }[]; tickets: VisualTicket[] }>(
+      part_id ? `/api/fact-graph?part_id=${encodeURIComponent(part_id)}` : "/api/fact-graph"
+    ),
+  certifyNode: (node_id: string, status: FactNode["visual_status"], note: string) =>
+    reqJson<{ node: FactNode; cascaded_stale: number; ticket_id: number | null }>(`/api/nodes/${encodeURIComponent(node_id)}/certify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status, note }),
+    }),
+  togglePin: (node_id: string, pinned: boolean) =>
+    reqJson<{ node: FactNode }>(`/api/nodes/${encodeURIComponent(node_id)}/pin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned }),
+    }),
+  listTickets: (status?: string) =>
+    reqJson<{ tickets: VisualTicket[] }>(status ? `/api/tickets?status=${encodeURIComponent(status)}` : "/api/tickets"),
+  resolveTicket: (ticket_id: number, status = "resolved") =>
+    reqJson<{ ok: boolean; tickets: VisualTicket[] }>(`/api/tickets/${ticket_id}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    }),
+  listModels: () => reqJson<{ models: NeuralModelPack[] }>("/api/models"),
+  toggleModel: (model_id: string, enabled: boolean) =>
+    reqJson<{ model: NeuralModelPack; models: NeuralModelPack[] }>(`/api/models/${encodeURIComponent(model_id)}/toggle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteModel: (model_id: string) =>
+    reqJson<{ ok: boolean; models: NeuralModelPack[] }>(`/api/models/${encodeURIComponent(model_id)}`, {
+      method: "DELETE",
+    }),
+  updateAiDebugSettings: (payload: { ai_debug_enabled?: boolean; external_plugin?: string }) =>
+    reqJson<{ ai_debug_enabled: boolean; external_plugin: string }>("/api/settings/ai-debug", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  listPasses: () =>
+    reqJson<{
+      passes: {
+        name: string;
+        category: string;
+        version: string;
+        priority: number;
+        target_features: string[];
+        matched_part_ids: string[];
+        matched_count: number;
+      }[];
+    }>("/api/passes"),
+  impactRerun: (payload: { pass_name?: string; feature_tag?: string; dry_run?: boolean; label?: string }) =>
+    reqJson<{
+      dry_run: boolean;
+      selector: { pass_name: string; feature_tag: string };
+      matched_count: number;
+      skipped_count: number;
+      skipped_part_ids: string[];
+      results: { part_id: string; display_name: string; ok: boolean; reused_seg?: boolean; error?: string }[];
+    }>("/api/pipeline/impact-rerun", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  batchRerunStale: (part_ids?: string[]) =>
+    reqJson<{ count: number; results: { part_id: string; ok: boolean; passed?: boolean; error?: string }[] }>(
+      "/api/pipeline/batch-rerun-stale",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(part_ids ? { part_ids } : {}),
+      }
+    ),
+  cleanupStorage: () =>
+    reqJson<{ deleted_nodes: number; freed_mb: number; storage: { asset_mb: number; node_count: number; pinned_count: number; cleanable_count: number } }>(
+      "/api/storage/cleanup",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      }
+    ),
+  fetchMesh: async (meshPath: string): Promise<MeshPayload> => {
+    const res = await fetch(fileUrl(meshPath));
+    if (!res.ok) throw new Error(`Failed loading mesh (${res.status})`);
+    return (await res.json()) as MeshPayload;
+  },
+};

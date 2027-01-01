@@ -1,0 +1,11 @@
+Mesh2BRep Studio
+Copyright 2026 Mesh2BRep Studio Contributors
+
+This product includes software developed by the Mesh2BRep Studio project,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project dynamically interfaces with third-party open-source components
+(including Open CASCADE Technology under LGPL-2.1 with OCCT Exception, OCP,
+NumPy, SciPy, Trimesh, Pillow, React, Three.js, Tauri, and Serde). See
+THIRD_PARTY_NOTICES.md for full license texts, attribution, and compliance
+details.

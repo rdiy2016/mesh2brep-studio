@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default offline-only capability for Mesh2BRep Studio",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
