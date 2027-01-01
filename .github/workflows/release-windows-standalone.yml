@@ -1,0 +1,201 @@
+name: Build Windows Standalone Portable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the standalone zip to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows-standalone-zip:
+    runs-on: windows-latest
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+
+      - name: Build Offline Frontend Bundle
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Build Tauri v2 Desktop Binary (Release)
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release
+
+      - name: Assemble Standalone Portable Bundle (Embedded Python 3.11 + OCCT 7.x)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ inputs.tag }}"
+          $StageRoot = Join-Path $env:RUNNER_TEMP "standalone_stage"
+          $PkgName = "Mesh2BRep-Studio-$Tag-win64-standalone"
+          $PkgDir = Join-Path $StageRoot $PkgName
+          if (Test-Path $StageRoot) { Remove-Item $StageRoot -Recurse -Force }
+          New-Item -ItemType Directory -Path $PkgDir | Out-Null
+
+          # 1. Native Tauri desktop executable
+          Copy-Item "src-tauri\target\release\mesh2brep-studio.exe" (Join-Path $PkgDir "mesh2brep-studio.exe")
+
+          # 2. Clean tracked engine source, docs, and license files
+          $tracked = git ls-files
+          foreach ($rel in $tracked) {
+            if ($rel.StartsWith("engine/tests/")) { continue }
+            if ($rel.StartsWith("engine/") -or $rel.StartsWith("docs/") -or
+                $rel -in @("README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "requirements.txt", "AGENTS.md")) {
+              $dst = Join-Path $PkgDir $rel
+              $parent = Split-Path -Parent $dst
+              if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+              Copy-Item $rel $dst
+            }
+          }
+
+          # 3. Official Python 3.11.9 Windows Embeddable Runtime (zero system Python required!)
+          $PyDir = Join-Path $PkgDir "python_runtime"
+          New-Item -ItemType Directory -Path $PyDir | Out-Null
+          $EmbedZip = Join-Path $StageRoot "python-3.11.9-embed-amd64.zip"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile $EmbedZip
+          Expand-Archive -Path $EmbedZip -DestinationPath $PyDir -Force
+          Remove-Item $EmbedZip -Force
+
+          # Enable site-packages AND parent folder (..) so `python_runtime\python.exe -m engine.cli` works out of the box!
+          $PthFile = Join-Path $PyDir "python311._pth"
+          @"
+          python311.zip
+          .
+          ..
+          Lib\site-packages
+          import site
+          "@ | Set-Content -Path $PthFile -Encoding ASCII
+
+          # 4. Install pure binary wheels into portable Lib\site-packages
+          $SiteDir = Join-Path $PyDir "Lib\site-packages"
+          New-Item -ItemType Directory -Path $SiteDir -Force | Out-Null
+          python -m pip install --upgrade pip
+          python -m pip install --target "$SiteDir" --only-binary=:all: --no-compile -r requirements.txt
+
+          # 5. Trim package test suites & caches to keep portable zip lean (~115-140 MB)
+          Get-ChildItem -Path $SiteDir -Directory -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -in @("__pycache__", "tests", "test", "testing") -and $_.FullName -notmatch "trimesh" } |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path $SiteDir -File -Recurse -Include *.pyc,*.pyo,*.pdb -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+          # 6. Write clear user Quickstart
+          $StartTxt = @"
+          Mesh2BRep Studio $Tag (Windows x64 Standalone Portable · Apache-2.0)
+          ====================================================================
+
+          100% 离线零联网 · 免装 Python · 内置 OpenCASCADE (OCCT 7.x) + SciPy 纯 CPU 绿色便携版
+
+          【使用方法】
+          直接双击 `mesh2brep-studio.exe` 即可启动！
+          无需安装 Python、无需安装依赖、无需联网，解压到任意英文或中文路径即可使用。
+
+          【核心功能】
+          - 拖入任意 `.stl` 零件 → 一键三阶段分割 / B-Rep 实体重建 / 几何验真
+          - 3D 视口直接点选任意面、拓扑边、顶点，查看几何参数与逐面算子溯源
+          - 默认严格纯解析零样条；左下角可按需开启「允许非初等曲面 B 样条拟合」
+          - 自动生成重建质量报告（A+/A/B/F 评级），支持一键导出 `.step` / 四视图 `.png` / `.md` 报告
+          - 右上角可切换「AI 调试与视觉认证驾驶舱」（127.0.0.1 离线 API + 10 工具 Stdio MCP）
+
+          项目主页与反馈：https://github.com/rdiy2016/mesh2brep-studio
+          "@
+          [System.IO.File]::WriteAllText((Join-Path $PkgDir "START_HERE.txt"), $StartTxt, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Output "Bundled standalone folder ready at: $PkgDir"
+
+      - name: End-to-End Smoke Test with Isolated Embedded Python (No System Python!)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ inputs.tag }}"
+          $PkgDir = Join-Path (Join-Path $env:RUNNER_TEMP "standalone_stage") "Mesh2BRep-Studio-$Tag-win64-standalone"
+          $BundledPy = Join-Path $PkgDir "python_runtime\python.exe"
+          $SmokeData = Join-Path $env:RUNNER_TEMP "smoke_data"
+          if (Test-Path $SmokeData) { Remove-Item $SmokeData -Recurse -Force }
+
+          # Strip system Python from PATH and PYTHONPATH so we prove 100% self-contained portability!
+          $env:PYTHONPATH = ""
+          $env:PYTHONHOME = ""
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+
+          Push-Location $PkgDir
+          try {
+            & $BundledPy -c "import numpy, scipy, PIL, trimesh, rtree, OCP; from engine.geometry_io import occt_available; from engine.solvers.wave6_adapter import wave6_available; assert occt_available() and wave6_available(); print('IMPORTS_OK:', OCP.__version__)"
+            if ($LASTEXITCODE -ne 0) { throw "Embedded Python import test failed" }
+
+            # Full 3-stage STL -> Stage 1 Seg -> Stage 2 OCCT STEP -> Stage 3 Verify -> Auto Quality Report test!
+            $SmokeScript = Join-Path $env:RUNNER_TEMP "smoke_e2e.py"
+            @"
+          from pathlib import Path
+          from engine.builtin_pipeline import StudioEngine
+          from engine.synthetic_bench import generate_public_benchmark_suite
+
+          root = Path(r"$SmokeData")
+          eng = StudioEngine(root / "data")
+          stls = generate_public_benchmark_suite(root / "stls")
+          part = eng.ingest_stl(stls[0])
+          res = eng.run_pipeline(part["part_id"], stages=["seg", "brep", "verify"], options={"allow_bspline_freeform": False})
+          ver = res["verify_node"]
+          qr = res["quality_report"]
+          assert ver["passed"], f"Verify failed: {ver}"
+          assert qr["grade"] in ("A+", "A"), f"Unexpected grade: {qr}"
+          assert Path(qr["report_md_path"]).exists()
+          print("E2E_SMOKE_PASS:", qr["grade"], qr["summary"]["step_faces"], "faces", qr["summary"]["max_bidir_dev_mm"], "mm")
+          "@ | Set-Content -Path $SmokeScript -Encoding UTF8
+            & $BundledPy $SmokeScript
+            if ($LASTEXITCODE -ne 0) { throw "Embedded Python 3-stage E2E test failed" }
+          } finally {
+            Pop-Location
+            if (Test-Path $SmokeData) { Remove-Item $SmokeData -Recurse -Force }
+          }
+
+      - name: Compress Standalone ZIP and Upload to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ inputs.tag }}"
+          $StageRoot = Join-Path $env:RUNNER_TEMP "standalone_stage"
+          $PkgName = "Mesh2BRep-Studio-$Tag-win64-standalone"
+          $PkgDir = Join-Path $StageRoot $PkgName
+          $ZipPath = Join-Path $StageRoot "$PkgName.zip"
+
+          # Clean any __pycache__ created during smoke test before zipping!
+          Get-ChildItem -Path $PkgDir -Directory -Recurse -Filter "__pycache__" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Fast high-ratio zip via .NET Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $PkgDir,
+            $ZipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $true
+          )
+          $SizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
+          $Hash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+          $SumFile = Join-Path $StageRoot "SHA256SUMS-standalone.txt"
+          "$Hash  $PkgName.zip" | Set-Content -Path $SumFile -Encoding ASCII
+          Write-Output "STANDALONE_ZIP_READY: $ZipPath ($SizeMB MB) SHA256=$Hash"
+
+          gh release upload $Tag "$ZipPath" "$SumFile" --clobber
