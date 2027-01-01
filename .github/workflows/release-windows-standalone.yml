@@ -184,6 +184,17 @@ jobs:
           Get-ChildItem -Path $PkgDir -Directory -Recurse -Filter "__pycache__" -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
+          # Report exact unzipped folder footprint for release notes & regression tracking
+          $UnzippedMB = [math]::Round(((Get-ChildItem -Path $PkgDir -File -Recurse | Measure-Object -Property Length -Sum).Sum) / 1MB, 2)
+          Write-Output "STANDALONE_UNZIPPED_MB: $UnzippedMB MB"
+          $SiteDir = Join-Path $PkgDir "python_runtime\Lib\site-packages"
+          Get-ChildItem -Path $SiteDir -ErrorAction SilentlyContinue | ForEach-Object {
+            $bytes = if ($_.PSIsContainer) { (Get-ChildItem -Path $_.FullName -File -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum } else { $_.Length }
+            [PSCustomObject]@{ Name = $_.Name; MB = [math]::Round($bytes / 1MB, 2) }
+          } | Sort-Object MB -Descending | Select-Object -First 10 | ForEach-Object {
+            Write-Output ("  site-packages: {0,7:N2} MB  {1}" -f $_.MB, $_.Name)
+          }
+
           # Fast high-ratio zip via .NET Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory(

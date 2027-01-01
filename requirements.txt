@@ -3,8 +3,8 @@
 numpy>=1.26.0
 pillow>=10.0.0
 
-# Full pure-CPU analytical STL-to-STEP reconstruction kernel (OCCT 7.x + SciPy + Trimesh)
+# Full pure-CPU analytical STL-to-STEP reconstruction kernel (OCCT 7.x no-VTK + SciPy + Trimesh)
 scipy>=1.11.0
 trimesh>=4.0.0
 rtree>=1.2.0
-cadquery-ocp>=7.7.0,<8.0.0
+cadquery-ocp-novtk>=7.8.1,<8.0.0
