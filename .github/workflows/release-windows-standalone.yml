@@ -93,7 +93,7 @@ jobs:
 
           # 5. Trim package test suites & caches to keep portable zip lean (~115-140 MB)
           Get-ChildItem -Path $SiteDir -Directory -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -in @("__pycache__", "tests", "test", "testing") -and $_.FullName -notmatch "trimesh" } |
+            Where-Object { $_.Name -in @("__pycache__", "tests") -and $_.FullName -notmatch "trimesh" } |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path $SiteDir -File -Recurse -Include *.pyc,*.pyo,*.pdb -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
