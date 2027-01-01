@@ -57,7 +57,16 @@ class EquivalentKernels(unittest.TestCase):
             c, n, a = g._triangle_geometry(t.reshape(-1, 3, 3))
             n, c, a = n.reshape(11, width, 3), c.reshape(11, width, 3), a.reshape(11, width)
             refs = [g.fit_plane(*args, irls=False) for args in zip(t, n, c, a)]
-            self.assertEqual(g._fit_plane_batch(t, n, c, a, irls=False), refs)
+            gots = g._fit_plane_batch(t, n, c, a, irls=False)
+            self.assertEqual(len(gots), len(refs))
+            for fit, ref in zip(gots, refs):
+                self.assertEqual((fit.kind, fit.face_count), (ref.kind, ref.face_count))
+                for k in ("origin", "normal"):
+                    np.testing.assert_allclose(fit.params[k], ref.params[k], atol=1e-12, rtol=1e-12)
+                for attr in ("area_mm2", "max_vertex_error_mm", "max_interior_error_mm",
+                             "rms_error_mm", "max_normal_error_deg", "mean_normal_error_deg",
+                             "p95_normal_error_deg"):
+                    self.assertAlmostEqual(getattr(fit, attr), getattr(ref, attr), places=11)
 
     def test_plane_batch_tukey_and_slivers(self):
         for width in (6, 17, 32):

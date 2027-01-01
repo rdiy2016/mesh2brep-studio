@@ -60,7 +60,7 @@ _UNITS = {
 def _public_text(value, fallback="[已隐藏文件信息]"):
     """Avoid propagating source filenames or filesystem paths from diagnostics."""
     text = str(value or "")
-    if re.search(r"(?i)(?:[a-z]:[\\/]|\\\\|(?:^|\s)/(?:home|users|tmp)/|\.stl\b)", text):
+    if re.search(r"(?i)(?:[a-z]:[\\/]|\\\\|(?:^|\s)/(?:home|users|tmp|var/folders|private/var|private/tmp)/|\.stl\b)", text):
         return fallback
     return text
 

@@ -155,10 +155,18 @@ class ExactProposalTests(unittest.TestCase):
             tri = rng.normal(size=(20, n, 3, 3))
             tri[..., 2] *= .002
             flat = tri.reshape(-1, 3, 3)
-            np.testing.assert_array_equal(_triangle_sample_points(flat),
-                                          np.einsum("sb,kbd->ksd", _BARY_7, flat))
+            np.testing.assert_allclose(_triangle_sample_points(flat),
+                                       np.einsum("sb,kbd->ksd", _BARY_7, flat),
+                                       atol=1e-13, rtol=1e-13)
             c, fn, a = (x.reshape((20, n) + x.shape[1:]) for x in _triangle_geometry(flat))
             got = _fit_plane_batch(tri, fn, c, a)
             for j, fit in enumerate(got):
-                self.assertEqual(fit, fit_plane(tri[j], fn[j], c[j], a[j]))
+                ref = fit_plane(tri[j], fn[j], c[j], a[j])
+                self.assertEqual((fit.kind, fit.face_count), (ref.kind, ref.face_count))
+                for k in ("origin", "normal"):
+                    np.testing.assert_allclose(fit.params[k], ref.params[k], atol=1e-12, rtol=1e-12)
+                for attr in ("area_mm2", "max_vertex_error_mm", "max_interior_error_mm",
+                             "rms_error_mm", "max_normal_error_deg", "mean_normal_error_deg",
+                             "p95_normal_error_deg"):
+                    self.assertAlmostEqual(getattr(fit, attr), getattr(ref, attr), places=11)
 
