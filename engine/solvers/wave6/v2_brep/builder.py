@@ -4772,6 +4772,7 @@ def _build_hybrid_once(
     demotion_reasons: dict[int, str], cfg: BuilderConfig,
     demoted_tris: set[int] | None = None, source: SegmentationResult | None = None,
     *, cache: _RetryCache | None = None,
+    freeform_blacklist_tri_keys: set[tuple[int, int, int]] | None = None,
 ) -> tuple[TopoDS_Shape | None, set[int], set[int], dict[str, Any]]:
     if cache is None and os.getenv("WAVE6_BATCH_PEEL_RETRY", "1") == "1":
         cache = _RetryCache()
@@ -4784,6 +4785,7 @@ def _build_hybrid_once(
         trial_demoted, trial_reasons = set(demoted_rids), dict(demotion_reasons)
         solid, bad, tris, stats = _build_hybrid_pass(
             seg, mesh, trial_demoted, trial_reasons, cfg, demoted_tris, source, cache=cache, focus=focus,
+            freeform_blacklist_tri_keys=freeform_blacklist_tri_keys,
         )
         if bad or tris or solid is not None:
             demoted_rids.update(trial_demoted)
@@ -4793,6 +4795,7 @@ def _build_hybrid_once(
     if not focus:
         solid, bad, tris, stats = _build_hybrid_pass(
             seg, mesh, demoted_rids, demotion_reasons, cfg, demoted_tris, source, cache=cache,
+            freeform_blacklist_tri_keys=freeform_blacklist_tri_keys,
         )
     if solid is None and stats.get("corners") and cache is not None:
         tris.update(_batch_corner_peels(
@@ -4812,7 +4815,14 @@ def _build_hybrid_once(
             and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
         )
         cache.mark_frontier(seg, bad, tris, initial_threshold=1 if fast_resolve_w23 else 48)
-    return solid, bad, tris, stats if solid is not None else {}
+    if solid is not None:
+        return solid, bad, tris, stats
+    if stats.get("bad_freeform_tri_keys"):
+        return None, bad, tris, {
+            "bad_freeform_tri_keys": stats["bad_freeform_tri_keys"],
+            "bad_freeform_count": int(stats.get("bad_freeform_count", 1)),
+        }
+    return None, bad, tris, {}
 
 
 def _build_hybrid_pass(
@@ -4826,6 +4836,7 @@ def _build_hybrid_pass(
     *, scope: set[int] | None = None, cache: _RetryCache | None = None,
     focus: set[int] | None = None, expected_precision: float | None = None,
     strip_policy: bool | None = None,
+    freeform_blacklist_tri_keys: set[tuple[int, int, int]] | None = None,
 ) -> tuple[TopoDS_Shape | None, set[int], set[int], dict[str, Any]]:
     """Run one complete Topology-First Direct Exact-Intersection Hybrid build pass.
 
@@ -6424,6 +6435,8 @@ def _build_hybrid_pass(
             demotion_reasons.update(probe.demotion_reasons)
             return result
         focus = None
+    if freeform_blacklist_tri_keys:
+        snapped.helpers["freeform_blacklist_tri_keys"] = freeform_blacklist_tri_keys
     return _materialize_hybrid(snapped, pass_registry, pair_undirected_edges, pair_cf_cache,
                                cache, reuse, early_trims, focus=focus, local=scope is not None)
 
@@ -9196,8 +9209,30 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
     retained_faces: list[TopoDS_Face] = []
     merged_poly_count = 0
     consumed_ret_tris: set[int] = set()
+    witness_guard_w24 = (
+        bool(cfg.allow_bspline_freeform)
+        and os.getenv("WAVE6_FREEFORM_WITNESS_GUARD_W24", "1") != "0"
+    )
+    freeform_patch_records: list[dict[str, Any]] = []
 
     if compact_facets and not preserve_network and pass_registry.ordered_passes(phase="post_build_precluster"):
+        precl_helpers: dict[str, Any] = {
+            "get_vertex": get_vertex,
+            "get_chord_edge": get_chord_edge,
+            "attach_chord_pcurve": attach_chord_pcurve,
+            "strip_pcurve": _strip_pcurve,
+            "replace_rim_edges": _replace_rim_edges,
+            "edge_ids": _edge_ids,
+            "measure_area": _measure_area,
+            "uv_v_overshoot_mm": _uv_v_overshoot_mm,
+            "tri_alt3_s": locals().get("_tri_alt3_s"),
+            "safe_retained_ring": _safe_retained_ring,
+            "project_chain_onto_curve": _project_chain_onto_curve,
+            "occt_builder": builder,
+        }
+        if witness_guard_w24:
+            precl_helpers["freeform_blacklist_tri_keys"] = state.helpers.get("freeform_blacklist_tri_keys") or set()
+            precl_helpers["freeform_patch_records"] = freeform_patch_records
         precl_ctx = V2PassContext(
             phase="post_build_precluster",
             seg=seg,
@@ -9243,24 +9278,67 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             demotion_reasons=demotion_reasons,
             stage1_freeform_tris=stage1_freeform_tris,
             stage1_freeform_tri_keys=stage1_freeform_tri_keys,
-            helpers={
-                "get_vertex": get_vertex,
-                "get_chord_edge": get_chord_edge,
-                "attach_chord_pcurve": attach_chord_pcurve,
-                "strip_pcurve": _strip_pcurve,
-                "replace_rim_edges": _replace_rim_edges,
-                "edge_ids": _edge_ids,
-                "measure_area": _measure_area,
-                "uv_v_overshoot_mm": _uv_v_overshoot_mm,
-                "tri_alt3_s": locals().get("_tri_alt3_s"),
-                "safe_retained_ring": _safe_retained_ring,
-                "project_chain_onto_curve": _project_chain_onto_curve,
-                "occt_builder": builder,
-            },
+            helpers=precl_helpers,
         )
         pass_registry.run_phase("post_build_precluster", precl_ctx)
         ret_work_faces = precl_ctx.ret_work_faces
         verts_snap_arr = precl_ctx.verts_snap_arr
+
+    # Post-freeform QEM decimation on UNCONSUMED Stage 1 retained triangles only:
+    # when WAVE6_BSPLINE_SKIP_PREDECIMATE skipped pre-decimation so FreeformBSplinePass
+    # could fit exact raw Stage 1 fillets, any remaining unconsumed non-BSpline triangles
+    # must still receive standard TB-002-guarded QEM decimation so freeform mode never
+    # bloats face/edge/retained counts above analytic mode.
+    if (
+        witness_guard_w24
+        and post_dec_tol > 0.0
+        and freeform_lock_verts
+        and len(ret_work_faces) >= 24
+    ):
+        unconsumed_idx_pf = [t for t in range(len(ret_work_faces)) if t not in consumed_ret_tris]
+        if len(unconsumed_idx_pf) >= 24:
+            consumed_idx_pf = [t for t in range(len(ret_work_faces)) if t in consumed_ret_tris]
+            locked_pf: set[int] = set(v_cache.keys()) | tight_ret_corners | seam_vertices | locked_exact_v
+            for edge in chord_cache:
+                locked_pf.update(edge)
+            for edge in analytic_boundary_edges:
+                locked_pf.update(edge)
+            if consumed_idx_pf:
+                locked_pf.update(int(v) for v in ret_work_faces[consumed_idx_pf].ravel().tolist())
+            for u_lk in units:
+                for lp_lk in [u_lk.outer_loop, *u_lk.hole_loops]:
+                    locked_pf.update(lp_lk)
+            for u_p, v_p in prot_set:
+                locked_pf.add(u_p)
+                locked_pf.add(v_p)
+            for t_sp in split_ret_tris:
+                locked_pf.update(faces[t_sp].tolist())
+            unc_faces_pf = ret_work_faces[unconsumed_idx_pf]
+            dec_unc_pf, moved_pf = _decimate_retained_subset(
+                verts_snap_arr,
+                verts,
+                unc_faces_pf,
+                locked_pf,
+                tol_mm=post_dec_tol,
+                min_alt_mm=max(4.0e-4, 4.0 * target_step_prec),
+                min_edge_mm=max(6.0e-4, 15.0 * target_step_prec),
+            )
+            if len(dec_unc_pf) < len(unc_faces_pf):
+                compaction["post_freeform_interior_collapses"] = (len(unc_faces_pf) - len(dec_unc_pf)) // 2
+                for vid_m, pt_m in moved_pf.items():
+                    v_cache.pop(vid_m, None)
+                    verts_snap_arr[vid_m] = pt_m
+                    vertex_xyz[vid_m] = pt_m
+                if consumed_idx_pf:
+                    cons_faces_pf = ret_work_faces[consumed_idx_pf]
+                    ret_work_faces = (
+                        np.vstack((cons_faces_pf, dec_unc_pf)) if len(dec_unc_pf) > 0 else cons_faces_pf
+                    )
+                    consumed_ret_tris.clear()
+                    consumed_ret_tris.update(range(len(cons_faces_pf)))
+                else:
+                    ret_work_faces = dec_unc_pf
+                    consumed_ret_tris.clear()
 
     if len(ret_work_faces) >= 2:
         # Dihedral-aware peel-and-merge coplanar polygon compaction:
@@ -10242,6 +10320,17 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                 fp = GProp_GProps()
                 BRepGProp.SurfaceProperties_s(ff, fp)
                 f_bad_pts.append(np.asarray(fp.CentreOfMass().Coord(), dtype=np.float64))
+        if witness_guard_w24 and freeform_patch_records and f_bad_pts:
+            off_an, off_ff_keys, off_ff_idx = _attribute_deviation_witnesses(
+                units, verts, faces, freeform_patch_records, f_bad_pts, cfg.tolerance_mm,
+            )
+            if off_ff_keys:
+                for rid in off_an:
+                    demotion_reasons[rid] = "solid_brepcheck_invalid"
+                return None, off_an, set(), {
+                    "bad_freeform_tri_keys": off_ff_keys,
+                    "bad_freeform_count": len(off_ff_idx),
+                }
         offending = _locate_nearest_analytic_regions(units, verts, faces, f_bad_pts)
         if not offending and units:
             worst = max({u.orig_region_id for u in units}, key=lambda rid: seg.regions[rid].max_interior_error_mm)
@@ -10287,6 +10376,8 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         "feature_tags": feature_tags,
         "pass_trace": pass_trace,
     }
+    if freeform_patch_records:
+        stats["freeform_patch_records"] = freeform_patch_records
     return solid, set(), set(), stats
 
 
@@ -10295,6 +10386,8 @@ def _locate_nearest_analytic_regions(
     vertices: np.ndarray,
     faces: np.ndarray,
     query_points: list[np.ndarray],
+    *,
+    max_dist_mm: float | None = None,
 ) -> set[int]:
     """Map 3D error witness points back to their nearest active analytic region_id(s)."""
     if not units or not query_points:
@@ -10311,8 +10404,247 @@ def _locate_nearest_analytic_regions(
     from scipy.spatial import cKDTree
 
     tree = cKDTree(cloud)
-    _, idx = tree.query(np.asarray(query_points, dtype=np.float64))
+    dists, idx = tree.query(np.asarray(query_points, dtype=np.float64))
+    if max_dist_mm is not None:
+        return {
+            int(rids[i])
+            for d_i, i in zip(np.atleast_1d(dists), np.atleast_1d(idx))
+            if float(d_i) <= max_dist_mm
+        }
     return {int(rids[i]) for i in np.atleast_1d(idx)}
+
+
+def _point_to_triangles_min_dist(
+    point: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+) -> tuple[float, int]:
+    """Exact vectorized Euclidean distance from one 3D point to a batch of triangles."""
+    if len(a) == 0:
+        return float("inf"), -1
+    p = np.asarray(point, dtype=np.float64)
+    ab = b - a
+    ac = c - a
+    ap = p - a
+    d1 = np.einsum("ij,ij->i", ab, ap)
+    d2 = np.einsum("ij,ij->i", ac, ap)
+    bp = p - b
+    d3 = np.einsum("ij,ij->i", ab, bp)
+    d4 = np.einsum("ij,ij->i", ac, bp)
+    cp = p - c
+    d5 = np.einsum("ij,ij->i", ab, cp)
+    d6 = np.einsum("ij,ij->i", ac, cp)
+
+    vc = d1 * d4 - d3 * d2
+    vb = d5 * d2 - d1 * d6
+    va = d3 * d6 - d5 * d4
+
+    closest = np.empty_like(a)
+    done = np.zeros(len(a), dtype=bool)
+
+    m = (d1 <= 0.0) & (d2 <= 0.0)
+    if np.any(m):
+        closest[m] = a[m]
+        done |= m
+
+    m = (~done) & (d3 >= 0.0) & (d4 <= d3)
+    if np.any(m):
+        closest[m] = b[m]
+        done |= m
+
+    m = (~done) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+    if np.any(m):
+        den = np.where((d1[m] - d3[m]) != 0.0, d1[m] - d3[m], 1.0)
+        v = np.clip(d1[m] / den, 0.0, 1.0)
+        closest[m] = a[m] + v[:, None] * ab[m]
+        done |= m
+
+    m = (~done) & (d6 >= 0.0) & (d5 <= d6)
+    if np.any(m):
+        closest[m] = c[m]
+        done |= m
+
+    m = (~done) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+    if np.any(m):
+        den = np.where((d2[m] - d6[m]) != 0.0, d2[m] - d6[m], 1.0)
+        w = np.clip(d2[m] / den, 0.0, 1.0)
+        closest[m] = a[m] + w[:, None] * ac[m]
+        done |= m
+
+    m = (~done) & (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+    if np.any(m):
+        num = d4[m] - d3[m]
+        den = num + (d5[m] - d6[m])
+        w = np.clip(np.where(den != 0.0, num / np.where(den != 0.0, den, 1.0), 0.0), 0.0, 1.0)
+        closest[m] = b[m] + w[:, None] * (c[m] - b[m])
+        done |= m
+
+    m = ~done
+    if np.any(m):
+        s = va[m] + vb[m] + vc[m]
+        den = np.where(np.abs(s) > 1e-30, s, 1.0)
+        v = np.clip(vb[m] / den, 0.0, 1.0)
+        w = np.clip(vc[m] / den, 0.0, 1.0)
+        closest[m] = a[m] + v[:, None] * ab[m] + w[:, None] * ac[m]
+
+    d2_all = np.einsum("ij,ij->i", closest - p, closest - p)
+    best_i = int(np.argmin(d2_all))
+    return float(math.sqrt(max(float(d2_all[best_i]), 0.0))), best_i
+
+
+def _attribute_deviation_witnesses(
+    units: list[_PatchUnit],
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    freeform_patch_records: list[dict[str, Any]],
+    query_points: list[np.ndarray],
+    tol_mm: float,
+) -> tuple[set[int], set[tuple[int, int, int]], set[int]]:
+    """Attribute deviation witness points to active analytic regions vs fitted freeform patches.
+
+    Prevents a deviation witness sitting on a freeform B-spline sheet from demoting
+    innocent nearby analytic regions, and returns ONLY genuinely offending analytic
+    region IDs plus offending freeform patch triangle keys to blacklist on retry.
+    """
+    if not query_points:
+        return set(), set(), set()
+
+    # Build AABB-indexed active analytic triangle table
+    an_tri_list: list[np.ndarray] = []
+    an_rid_list: list[np.ndarray] = []
+    for u in units:
+        fi = np.asarray(u.face_indices, dtype=np.int32)
+        if len(fi) == 0:
+            continue
+        an_tri_list.append(faces[fi])
+        an_rid_list.append(np.full(len(fi), int(u.orig_region_id), dtype=np.int32))
+    if an_tri_list:
+        an_tris = np.vstack(an_tri_list)
+        an_rids = np.concatenate(an_rid_list)
+        an_v0 = vertices[an_tris[:, 0]]
+        an_v1 = vertices[an_tris[:, 1]]
+        an_v2 = vertices[an_tris[:, 2]]
+        an_bmin = np.minimum(np.minimum(an_v0, an_v1), an_v2)
+        an_bmax = np.maximum(np.maximum(an_v0, an_v1), an_v2)
+    else:
+        an_rids = np.empty(0, dtype=np.int32)
+        an_v0 = an_v1 = an_v2 = an_bmin = an_bmax = np.empty((0, 3), dtype=np.float64)
+
+    # Precompute AABBs for freeform patch owned triangles and OCCT BSpline faces
+    ff_entries: list[dict[str, Any]] = []
+    n_verts = len(vertices)
+    for pidx, rec in enumerate(freeform_patch_records or ()):
+        tkeys = [
+            tuple(int(v) for v in tk)
+            for tk in (rec.get("tri_keys") or ())
+            if len(tk) == 3 and max(tk) < n_verts and min(tk) >= 0
+        ]
+        if tkeys:
+            tk_arr = np.asarray(tkeys, dtype=np.int32)
+            fv0 = vertices[tk_arr[:, 0]]
+            fv1 = vertices[tk_arr[:, 1]]
+            fv2 = vertices[tk_arr[:, 2]]
+            fmin = np.minimum(np.minimum(fv0, fv1), fv2)
+            fmax = np.maximum(np.maximum(fv0, fv1), fv2)
+            p_bmin = fmin.min(axis=0)
+            p_bmax = fmax.max(axis=0)
+        else:
+            fv0 = fv1 = fv2 = fmin = fmax = np.empty((0, 3), dtype=np.float64)
+            p_bmin = np.full(3, float("inf"))
+            p_bmax = np.full(3, float("-inf"))
+        face_boxes: list[tuple[Any, np.ndarray, np.ndarray]] = []
+        for f_bs in rec.get("faces") or ():
+            try:
+                lo_f, hi_f = _shape_box(f_bs)
+                face_boxes.append((f_bs, lo_f, hi_f))
+            except Exception:
+                continue
+        ff_entries.append({
+            "pidx": pidx,
+            "tri_keys": tkeys,
+            "v0": fv0, "v1": fv1, "v2": fv2,
+            "bmin": fmin, "bmax": fmax,
+            "p_bmin": p_bmin, "p_bmax": p_bmax,
+            "face_boxes": face_boxes,
+        })
+
+    an_cap = max(6.0 * float(tol_mm), 0.25)
+    ff_cap = max(10.0 * float(tol_mm), 1.0)
+    offending_an: set[int] = set()
+    offending_ff_idx: set[int] = set()
+
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+    for raw_pt in query_points:
+        w = np.asarray(raw_pt, dtype=np.float64)
+        # 1. Exact distance to nearest active analytic triangle
+        d_an = float("inf")
+        best_rid = -1
+        if len(an_rids) > 0:
+            box_d = np.linalg.norm(
+                np.maximum(0.0, np.maximum(an_bmin - w, w - an_bmax)), axis=1
+            )
+            min_bd = float(box_d.min())
+            cand_mask = box_d <= max(min_bd + 0.5, an_cap)
+            cand_idx = np.flatnonzero(cand_mask)
+            if len(cand_idx) > 2048:
+                cand_idx = cand_idx[np.argpartition(box_d[cand_idx], 2048)[:2048]]
+            d_loc, li = _point_to_triangles_min_dist(w, an_v0[cand_idx], an_v1[cand_idx], an_v2[cand_idx])
+            if li >= 0:
+                d_an = d_loc
+                best_rid = int(an_rids[cand_idx[li]])
+
+        # 2. Exact distance to nearest fitted freeform BSpline patch (owned tris + BSpline surface)
+        d_ff = float("inf")
+        best_pidx = -1
+        vtx_w = None
+        probe_cap = max(ff_cap, min(d_an + 0.1, 2.5))
+        for ent in ff_entries:
+            if len(ent["v0"]) > 0:
+                p_bd = float(np.linalg.norm(np.maximum(0.0, np.maximum(ent["p_bmin"] - w, w - ent["p_bmax"]))))
+                if p_bd <= min(probe_cap, d_ff + 1e-6):
+                    t_bd = np.linalg.norm(
+                        np.maximum(0.0, np.maximum(ent["bmin"] - w, w - ent["bmax"])), axis=1
+                    )
+                    sel = np.flatnonzero(t_bd <= min(probe_cap, d_ff + 0.1))
+                    if len(sel) > 0:
+                        dt_f, _ = _point_to_triangles_min_dist(
+                            w, ent["v0"][sel], ent["v1"][sel], ent["v2"][sel]
+                        )
+                        if dt_f < d_ff:
+                            d_ff = dt_f
+                            best_pidx = ent["pidx"]
+            for f_bs, lo_f, hi_f in ent["face_boxes"]:
+                f_bd = float(np.linalg.norm(np.maximum(0.0, np.maximum(lo_f - w, w - hi_f))))
+                if f_bd > min(probe_cap, d_ff + 1e-6):
+                    continue
+                if vtx_w is None:
+                    vtx_w = BRepBuilderAPI_MakeVertex(gp_Pnt(float(w[0]), float(w[1]), float(w[2]))).Vertex()
+                try:
+                    ext = BRepExtrema_DistShapeShape(vtx_w, f_bs)
+                    ext.Perform()
+                    if ext.IsDone() and ext.NbSolution() > 0:
+                        df_s = float(ext.Value())
+                        if df_s < d_ff:
+                            d_ff = df_s
+                            best_pidx = ent["pidx"]
+                except Exception:
+                    continue
+
+        # 3. Ownership decision: freeform wins when witness lies on/near a BSpline patch,
+        #    and analytic faces are NEVER demoted for distant witnesses (> an_cap).
+        if best_pidx >= 0 and (d_ff <= d_an + 1e-4 or (d_an > an_cap and d_ff <= ff_cap)):
+            offending_ff_idx.add(best_pidx)
+        elif best_rid >= 0 and d_an <= an_cap:
+            offending_an.add(best_rid)
+        elif best_pidx >= 0 and d_ff < d_an:
+            offending_ff_idx.add(best_pidx)
+
+    offending_ff_keys: set[tuple[int, int, int]] = set()
+    for pidx in offending_ff_idx:
+        offending_ff_keys.update(ff_entries[pidx]["tri_keys"])
+    return offending_an, offending_ff_keys, offending_ff_idx
 
 
 def _quick_verify_shape_against_mesh(
@@ -10461,13 +10793,27 @@ def build_brep(
 
     # --- Path B: Topology-First Exact-Intersection Hybrid Builder + Local Demotion Loop ---
     cached_dev: tuple[float, float] | None = None
+    witness_guard_w24 = (
+        bool(cfg.allow_bspline_freeform)
+        and os.getenv("WAVE6_FREEFORM_WITNESS_GUARD_W24", "1") != "0"
+    )
+    freeform_blacklist_tri_keys: set[tuple[int, int, int]] = set()
+    ff_witness_rollbacks = 0
     if solid is None:
         cache = _RetryCache() if os.getenv("WAVE6_BATCH_PEEL_RETRY", "1") == "1" else None
         for _ in range(cfg.max_demotion_rounds):
             cand, bad_rids, bad_tris, cur_stats = _build_hybrid_once(
                 work_seg, work_mesh, demoted_rids, demotion_reasons, cfg, demoted_tris, source=seg, cache=cache,
+                freeform_blacklist_tri_keys=freeform_blacklist_tri_keys if witness_guard_w24 else None,
             )
             if cand is None:
+                bad_ff_keys = set(cur_stats.get("bad_freeform_tri_keys") or ()) - freeform_blacklist_tri_keys
+                if witness_guard_w24 and bad_ff_keys:
+                    freeform_blacklist_tri_keys.update(bad_ff_keys)
+                    ff_witness_rollbacks += int(cur_stats.get("bad_freeform_count", 1))
+                    demoted_rids.update(bad_rids)
+                    demoted_tris.update(bad_tris)
+                    continue
                 if not bad_rids and not bad_tris:
                     for r in work_seg.regions:
                         if r.kind != "retained_facet" and r.region_id not in demoted_rids:
@@ -10498,18 +10844,42 @@ def build_brep(
                 )
                 if not ok_tol and worst_pts:
                     active_units, _ = _build_patch_units(work_seg, work_mesh, set(demoted_rids), {}, demoted_tris)
-                    offenders = _locate_nearest_analytic_regions(
-                        active_units, work_seg.vertices, work_seg.faces, worst_pts
-                    )
-                    if offenders:
-                        for rid in offenders:
-                            demoted_rids.add(rid)
-                            demotion_reasons[rid] = f"deviation_exceeded(fwd={f_mm:.5f},rev={r_mm:.5f})"
-                        continue
+                    if witness_guard_w24:
+                        offenders_an, offenders_ff_keys, offenders_ff_idx = _attribute_deviation_witnesses(
+                            active_units,
+                            work_seg.vertices,
+                            work_seg.faces,
+                            cur_stats.get("freeform_patch_records") or [],
+                            worst_pts,
+                            cfg.tolerance_mm,
+                        )
+                        new_ff_keys = offenders_ff_keys - freeform_blacklist_tri_keys
+                        if new_ff_keys or offenders_an:
+                            if new_ff_keys:
+                                freeform_blacklist_tri_keys.update(new_ff_keys)
+                                ff_witness_rollbacks += len(offenders_ff_idx)
+                            for rid in offenders_an:
+                                demoted_rids.add(rid)
+                                demotion_reasons[rid] = f"deviation_exceeded(fwd={f_mm:.5f},rev={r_mm:.5f})"
+                            continue
+                    else:
+                        offenders = _locate_nearest_analytic_regions(
+                            active_units, work_seg.vertices, work_seg.faces, worst_pts
+                        )
+                        if offenders:
+                            for rid in offenders:
+                                demoted_rids.add(rid)
+                                demotion_reasons[rid] = f"deviation_exceeded(fwd={f_mm:.5f},rev={r_mm:.5f})"
+                            continue
                 cached_dev = (f_mm, r_mm)
 
             solid = cand
             stats = cur_stats
+            if ff_witness_rollbacks > 0:
+                rc_map = dict(stats.get("retained_compaction") or {})
+                rc_map["freeform_witness_rollbacks"] = int(ff_witness_rollbacks)
+                rc_map["freeform_blacklisted_tris"] = int(len(freeform_blacklist_tri_keys))
+                stats["retained_compaction"] = rc_map
             path_used = "hybrid_fallback" if (demoted_rids or demoted_tris) else "hybrid_exact"
             break
 

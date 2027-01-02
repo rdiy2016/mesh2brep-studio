@@ -2399,6 +2399,13 @@ class FreeformBSplinePass:
         fillet_patch = os.getenv("WAVE6_BSPLINE_FILLET_PATCH", "1") != "0"
         ring_fillet = os.getenv("WAVE6_BSPLINE_RING_FILLET", "1") != "0"
         ring_ridge_split = os.getenv("WAVE6_BSPLINE_RING_RIDGE_SPLIT_W23", "1") != "0"
+        witness_guard_w24 = os.getenv("WAVE6_FREEFORM_WITNESS_GUARD_W24", "1") != "0"
+        blacklist_keys: set[tuple[int, int, int]] = (
+            set(ctx.helpers.get("freeform_blacklist_tri_keys") or ())
+            if witness_guard_w24
+            else set()
+        )
+        patch_records: list[dict[str, Any]] = []
         ring_faces = 0
         pinched = []
         get_vertex = ctx.helpers["get_vertex"]
@@ -2417,7 +2424,7 @@ class FreeformBSplinePass:
                 continue
             a, b, c = ctx.ret_work_faces[idx_u].tolist()
             tri_key = tuple(sorted((int(a), int(b), int(c))))
-            if tri_key not in ff_keys:
+            if tri_key not in ff_keys or tri_key in blacklist_keys:
                 skipped_fallback += 1
                 continue
             pool.append(("unsplit", idx_u, (int(a), int(b), int(c))))
@@ -2426,6 +2433,10 @@ class FreeformBSplinePass:
                 skipped_fallback += 1
                 continue
             a, b, c = ctx.faces[t_sp].tolist()
+            tri_key = tuple(sorted((int(a), int(b), int(c))))
+            if tri_key in blacklist_keys:
+                skipped_fallback += 1
+                continue
             pool.append(("split", int(t_sp), (int(a), int(b), int(c))))
 
         if len(pool) < 4:
@@ -2906,6 +2917,33 @@ class FreeformBSplinePass:
             bu_chk, bv_chk, bz_chk = _to_uvz(bnd_pts)
             iu_chk, iv_chk, iz_chk = _to_uvz(int_pts)
 
+            dense_uvz: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+            def _dense_tri_bernstein_ok(coeffs_chk: np.ndarray, deg_chk: int) -> bool:
+                nonlocal dense_uvz
+                if not witness_guard_w24:
+                    return True
+                if dense_uvz is None:
+                    k_sub = 6 if len(comp_tris) <= 500 else 4
+                    bary = np.asarray(
+                        [
+                            (i / k_sub, j / k_sub, (k_sub - i - j) / k_sub)
+                            for i in range(k_sub + 1)
+                            for j in range(k_sub + 1 - i)
+                            if (i < k_sub and j < k_sub and (i + j) > 0)
+                        ],
+                        dtype=np.float64,
+                    )
+                    tri_arr_d = np.asarray(comp_tris, dtype=np.int64)
+                    uv_d, loc_d = np.unique(tri_arr_d, return_inverse=True)
+                    loc_d = loc_d.reshape(-1, 3)
+                    vp_d = np.asarray([_vpos(int(vid)) for vid in uv_d], dtype=np.float64)
+                    pts_d = np.einsum("mc,tcd->tmd", bary, vp_d[loc_d]).reshape(-1, 3)
+                    dense_uvz = _to_uvz(pts_d)
+                du_d, dv_d, dz_d = dense_uvz
+                d_res = np.abs(_tensor_bernstein_basis(du_d, dv_d, deg_chk) @ coeffs_chk - dz_d)
+                return float(np.max(d_res)) <= int_budget
+
             best_fit: tuple[int, np.ndarray, float, float] | None = None
             for deg in (3, 4, 5):
                 n_unk = (deg + 1) ** 2
@@ -2927,6 +2965,10 @@ class FreeformBSplinePass:
                 max_b = float(np.max(b_res))
                 max_i = float(np.max(i_res))
                 if max_i <= int_budget and max_b <= bnd_budget:
+                    if not _dense_tri_bernstein_ok(coeffs, deg):
+                        # Already overfit at this degree yet oscillating inside triangles;
+                        # raising degree further only worsens Runge oscillation.
+                        break
                     # On long, thin triangles, a dense trim can outweigh the
                     # interior samples. Try one less boundary-biased fit at
                     # the same degree, with a stricter trim budget than above.
@@ -2941,7 +2983,11 @@ class FreeformBSplinePass:
                         residual = np.abs(A @ alt - fz)
                         alt_b = float(residual[:len(bnd_pts)].max())
                         alt_i = float(residual[len(bnd_pts):].max())
-                        if alt_i < max_i and alt_b <= min(bnd_budget, 0.33 * tol_mm, 0.0066):
+                        if (
+                            alt_i < max_i
+                            and alt_b <= min(bnd_budget, 0.33 * tol_mm, 0.0066)
+                            and _dense_tri_bernstein_ok(alt, deg)
+                        ):
                             coeffs, max_i, max_b = alt, alt_i, alt_b
                     best_fit = (deg, coeffs, max_i, max_b)
                     break
@@ -3163,7 +3209,13 @@ class FreeformBSplinePass:
                     raise ValueError(f"bspline_etol_exceeded({max_etol:.5f})")
 
                 fitted_areas[len(ctx.retained_faces)] = f_area
+                face_idx_new = len(ctx.retained_faces)
                 ctx.retained_faces.append(face)
+                if witness_guard_w24 and undo is None:
+                    patch_records.append({
+                        "face_indices": [face_idx_new],
+                        "tri_keys": [tuple(sorted(pool[pi][2])) for pi in comp_ids],
+                    })
                 for pi in comp_ids:
                     sk, sid, _ = pool[pi]
                     if sk == "split":
@@ -3285,6 +3337,11 @@ class FreeformBSplinePass:
                     (consumed_split_ids if kind == "split" else consumed_unsplit_ids).discard(sid)
                 rolled_back += 1
                 return False
+            if witness_guard_w24 and len(ctx.retained_faces) > start:
+                patch_records.append({
+                    "face_indices": list(range(start, len(ctx.retained_faces))),
+                    "tri_keys": [tuple(sorted(pool[pi][2])) for pi in ids],
+                })
             return True
 
         absorbed = set()
@@ -3309,6 +3366,8 @@ class FreeformBSplinePass:
                 candidates = _absorb_candidates(ctx, pool, _vpos, tol_mm, trial, shared_ellipses)
                 for ids, units, removed, patches, model, overrides in candidates:
                     if not covered.isdisjoint(ids) or not absorbed.isdisjoint(units):
+                        continue
+                    if blacklist_keys and any(tuple(sorted(pool[i][2])) in blacklist_keys for i in ids):
                         continue
                     if not _emit_charts(ids, patches, model, overrides):
                         continue
@@ -3396,6 +3455,15 @@ class FreeformBSplinePass:
             ctx.compaction["bspline_consumed_tris"] = (
                 int(ctx.compaction.get("bspline_consumed_tris", 0)) + consumed_total
             )
+        if witness_guard_w24 and patch_records and "freeform_patch_records" in ctx.helpers:
+            target_recs = ctx.helpers["freeform_patch_records"]
+            for rec in patch_records:
+                rec["faces"] = [
+                    ctx.retained_faces[fi]
+                    for fi in rec["face_indices"]
+                    if 0 <= fi < len(ctx.retained_faces)
+                ]
+                target_recs.append(rec)
 
         return {
             "applied": applied_faces,
