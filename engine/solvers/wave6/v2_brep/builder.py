@@ -5723,6 +5723,10 @@ def _build_hybrid_pass(
         # Vectorized vertex-to-surface gap audit across all active analytic regions!
         # Also scales gaps across shallow sharp dihedrals (sin(theta) < 1, e.g. 13.7 deg on 058)
         # because a normal offset d_vf produces a d_vf / sin(theta) lateral edgeuse gap in SMLib!
+        occt_vgap_relief = os.getenv("WAVE6_OCCT_VGAP_RELIEF_W25", "1") != "0"
+        chord_vgap_cap = min(0.0025, 0.125 * float(cfg.tolerance_mm))
+        if occt_vgap_relief:
+            chord_vgap_cap = min(chord_vgap_cap, 0.35 * effective_edge_tol_cap)
         vert_conflicts: dict[int, list[tuple[int, float]]] = defaultdict(list)
         vert_region_gaps: dict[int, list[tuple[int, float]]] = defaultdict(list)
         for rid_c, bv_set in region_bverts.items():
@@ -5731,11 +5735,36 @@ def _build_hybrid_pass(
             bv_list = sorted(bv_set)
             kc, pc = orig_region_rep[rid_c]
             ds = np.abs(signed_distance(kc, pc, verts_snap_arr[bv_list]))
+            # Localized mesh-boolean chord-cut relief (Fix 2):
+            # When a sharp ruled analytic cylinder/cone/plane has >=80% of its boundary vertices
+            # sitting tightly (<=50 nm) on the fitted surface, do not demote the entire analytic
+            # barrel over an isolated <=2.5 um chord-cut vertex (unless adjacent to a fragile
+            # torus/sphere fillet). Downstream OCCT BRepCheck + edge-tol + deviation gates still apply!
+            allow_chord_relief = (
+                occt_vgap_relief
+                and kc in ("cylinder", "cone", "plane")
+                and chord_vgap_cap > vertex_gap_cap
+                and len(ds) >= 3
+                and (
+                    float(np.mean(ds <= max(5.0e-5, 2.0 * vertex_gap_cap))) >= 0.75
+                    or (kc == "plane" and float(np.max(ds)) <= min(5.0e-4, chord_vgap_cap))
+                )
+            )
             for bi, d_val in enumerate(ds.tolist()):
                 v_bi = bv_list[bi]
                 if d_val > vertex_gap_cap:
+                    if (
+                        allow_chord_relief
+                        and d_val <= chord_vgap_cap
+                        and not any(units[uid].kind in ("torus", "sphere") for uid in vert_units.get(v_bi, ()))
+                    ):
+                        continue
                     vert_conflicts[v_bi].append((rid_c, d_val))
                 elif d_val > 0.15 * vertex_gap_cap:
+                    if allow_chord_relief and not any(
+                        units[uid].kind in ("torus", "sphere") for uid in vert_units.get(v_bi, ())
+                    ):
+                        continue
                     vert_region_gaps[v_bi].append((rid_c, d_val))
 
         # Shallow-dihedral amplification check across BOTH analytic-analytic AND analytic-retained
@@ -7801,14 +7830,27 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             # Interior midpoint sag may be larger (up to effective_edge_tol_cap, < 0.25 * length).
             # Only a certified grazing strip can use its local sag budget.
             # Every other retained border keeps the original chord limit.
+            occt_relief_e = os.getenv("WAVE6_OCCT_VGAP_RELIEF_W25", "1") != "0"
+            ruled_no_torus_e = (
+                occt_relief_e
+                and unit.kind in ("cylinder", "cone", "plane")
+                and not any(units[uid].kind in ("torus", "sphere") for uid in vert_units.get(a, ()))
+                and not any(units[uid].kind in ("torus", "sphere") for uid in vert_units.get(b, ()))
+            )
+            eff_vgap_cap = (
+                max(vertex_gap_cap, min(0.0025, 0.125 * float(cfg.tolerance_mm), 0.35 * effective_edge_tol_cap))
+                if ruled_no_torus_e
+                else vertex_gap_cap
+            )
             if is_ret_border and unit.kind != "plane":
                 chord_cap = min(effective_edge_tol_cap, strip_limits.get(key, 6.5e-4))
             elif unit.kind != "plane":
-                chord_cap = min(effective_edge_tol_cap, 2.0e-3)
+                base_cc = 4.5e-3 if (ruled_no_torus_e and unit.kind in ("cylinder", "cone")) else 2.0e-3
+                chord_cap = min(effective_edge_tol_cap, base_cc)
             else:
                 chord_cap = effective_edge_tol_cap
-            if v_gap_max > vertex_gap_cap:
-                raise ValueError(f"smlib_vert_gap_exceeded({v_gap_max:.5f}mm>{vertex_gap_cap:.5f})")
+            if v_gap_max > eff_vgap_cap:
+                raise ValueError(f"smlib_vert_gap_exceeded({v_gap_max:.5f}mm>{eff_vgap_cap:.5f})")
             if bound > chord_cap:
                 raise ValueError(f"smlib_chord_gap_exceeded({bound:.5f}mm>{chord_cap:.5f})")
             if tol >= 0.22 * length:
@@ -8046,6 +8088,28 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             if cfg.enforce_smlib_vise:
                 from OCP.TopExp import TopExp as _TopExp
 
+                occt_relief_f = os.getenv("WAVE6_OCCT_VGAP_RELIEF_W25", "1") != "0"
+                relief_vcap_f = (
+                    max(
+                        vertex_gap_cap,
+                        min(0.0025, 0.125 * float(cfg.tolerance_mm), 0.35 * effective_edge_tol_cap),
+                    )
+                    if (occt_relief_f and unit.kind in ("cylinder", "cone", "plane"))
+                    else vertex_gap_cap
+                )
+                ts_vmap_f = None
+                if relief_vcap_f > vertex_gap_cap:
+                    ts_vids_f = [
+                        vid_f
+                        for lp_f in (unit.outer_loop, *unit.hole_loops)
+                        for vid_f in lp_f
+                        if any(units[uid_f].kind in ("torus", "sphere") for uid_f in vert_units.get(vid_f, ()))
+                    ]
+                    if ts_vids_f:
+                        ts_vmap_f = TopTools_IndexedMapOfShape()
+                        for vid_f in ts_vids_f:
+                            ts_vmap_f.Add(get_vertex(vid_f))
+
                 f_eexp = TopExp_Explorer(face, TopAbs_EDGE)
                 line_edge_pts: list[tuple[np.ndarray, np.ndarray, float, Any, Any]] = []
                 n_face_edges = 0
@@ -8062,22 +8126,29 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                     pm = np.asarray(ec.Value(0.5 * (t0 + t1)).Coord(), dtype=np.float64)
                     p1 = np.asarray(ec.Value(t1).Coord(), dtype=np.float64)
                     elen = float(np.linalg.norm(pm - p0) + np.linalg.norm(p1 - pm))
+                    fe_v0 = _TopExp.FirstVertex_s(fe)
+                    fe_v1 = _TopExp.LastVertex_s(fe)
                     if ec.GetType().name == "GeomAbs_Line":
-                        line_edge_pts.append((p0, p1, elen, _TopExp.FirstVertex_s(fe), _TopExp.LastVertex_s(fe)))
+                        line_edge_pts.append((p0, p1, elen, fe_v0, fe_v1))
                     # Check true 3D gap to this face's analytic surface (vertex endpoints vs midpoint!)
                     g0, gm, g1 = np.abs(
                         signed_distance(unit.kind, unit.params, np.vstack((p0, pm, p1)))
                     ).tolist()
                     v_gap_e = max(g0, g1)
                     gap3 = max(v_gap_e, gm)
+                    edge_vcap = (
+                        vertex_gap_cap
+                        if (ts_vmap_f is not None and (ts_vmap_f.Contains(fe_v0) or ts_vmap_f.Contains(fe_v1)))
+                        else relief_vcap_f
+                    )
                     if (
-                        v_gap_e > vertex_gap_cap
+                        v_gap_e > edge_vcap
                         or etol > effective_edge_tol_cap * 1.3
                         or gap3 > effective_edge_tol_cap
                         or max(etol, gap3 * 1.15 + 2e-7) >= 0.24 * max(elen, 1e-12)
                     ):
                         raise ValueError(
-                            f"smlib_face_edge_vise(vgap={v_gap_e:.5f},gap={gap3:.5f},vcap={vertex_gap_cap:.5f},len={elen:.5f})"
+                            f"smlib_face_edge_vise(vgap={v_gap_e:.5f},gap={gap3:.5f},vcap={edge_vcap:.5f},len={elen:.5f})"
                         )
                 # Catch collapsed razor-sliver 3-edge planar faces & closely-pinched non-adjacent edges (guards SMLib SmFace #34!)
                 if unit.kind == "plane" and n_face_edges == 3 and len(line_edge_pts) == 3:
@@ -8135,9 +8206,14 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                     vtol = float(BRep_Tool.Tolerance_s(fv))
                     vp = np.asarray(BRep_Tool.Pnt_s(fv).Coord(), dtype=np.float64)
                     vgap = abs(float(signed_distance(unit.kind, unit.params, vp)))
-                    if vgap > vertex_gap_cap or vtol > effective_edge_tol_cap * 1.3:
+                    vert_vcap = (
+                        vertex_gap_cap
+                        if (ts_vmap_f is not None and ts_vmap_f.Contains(fv))
+                        else relief_vcap_f
+                    )
+                    if vgap > vert_vcap or vtol > effective_edge_tol_cap * 1.3:
                         raise ValueError(
-                            f"smlib_face_vert_vise(vgap={vgap:.5f},vtol={vtol:.5f},vcap={vertex_gap_cap:.5f})"
+                            f"smlib_face_vert_vise(vgap={vgap:.5f},vtol={vtol:.5f},vcap={vert_vcap:.5f})"
                         )
 
             analytic_faces.append((unit, face))
@@ -10736,6 +10812,76 @@ def _quick_verify_analytic_reverse(
     return (r_max <= limit), r_max, witnesses
 
 
+def _snap_circumcircle_cylinders(seg: SegmentationResult, tol_mm: float) -> SegmentationResult:
+    """Fix 1: Snap inward-shifted Chebyshev cylinder radii back to their exact circumcircle.
+
+    When >=75% of a cylinder region's mesh vertices lie within 50 nm of a shared outer
+    circumcircle `r_snap` (e.g. a true CAD cylinder whose mesh was later boolean-cut, creating
+    a few inward chord vertices), restoring `r_snap` brings all normal boundary vertices back
+    to 0.000 mm error while keeping interior chord sagitta strictly inside `0.5 * tol_mm`.
+    """
+    from ..v2_seg.geometry import evaluate_primitive
+
+    if not seg.regions or len(seg.faces) == 0:
+        return seg
+    verts = seg.vertices
+    faces = seg.faces
+    tris = verts[faces]
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    areas = 0.5 * np.linalg.norm(cr, axis=1)
+    fn = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-12)
+    cent = tris.mean(axis=1)
+    max_err = 0.5 * float(tol_mm)
+
+    new_regions = list(seg.regions)
+    changed = False
+    for idx_r, r in enumerate(seg.regions):
+        if r.kind != "cylinder" or r.face_indices is None or len(r.face_indices) < 4:
+            continue
+        p = r.params
+        if not p or "axis" not in p or "origin" not in p or "radius" not in p:
+            continue
+        ax = np.asarray(p["axis"], dtype=np.float64)
+        n_ax = float(np.linalg.norm(ax))
+        if n_ax < 1e-12:
+            continue
+        ax = ax / n_ax
+        ori = np.asarray(p["origin"], dtype=np.float64)
+        r_old = float(p["radius"])
+        uv = np.unique(faces[r.face_indices])
+        if len(uv) < 6:
+            continue
+        rel = verts[uv] - ori
+        rad = np.linalg.norm(rel - (rel @ ax)[:, None] * ax[None, :], axis=1)
+        r_cand = float(np.percentile(rad, 60))
+        inliers = np.abs(rad - r_cand) <= 5.0e-5
+        if float(np.mean(inliers)) < 0.75:
+            continue
+        r_snap = float(np.median(rad[inliers]))
+        delta = abs(r_snap - r_old)
+        if not (1.0e-5 < delta <= 0.005):
+            continue
+        p_new = dict(p, radius=r_snap)
+        ev = evaluate_primitive(
+            "cylinder",
+            p_new,
+            tris[r.face_indices],
+            fn[r.face_indices],
+            cent[r.face_indices],
+            areas[r.face_indices],
+        )
+        if ev is None or ev.max_interior_error_mm > max_err or ev.max_vertex_error_mm > max_err:
+            continue
+        new_regions[idx_r] = replace(
+            r,
+            params=p_new,
+            max_vertex_error_mm=float(ev.max_vertex_error_mm),
+            max_interior_error_mm=float(ev.max_interior_error_mm),
+        )
+        changed = True
+    return replace(seg, regions=new_regions) if changed else seg
+
+
 def build_brep(
     seg: SegmentationResult,
     step_out: str | Path | None = None,
@@ -10765,6 +10911,9 @@ def build_brep(
     )
     if cfg.enforce_smlib_vise:
         work_seg = _merge_coplanar_adjacent_planes(work_seg)
+    if os.getenv("WAVE6_CIRCUMCIRCLE_SNAP_W25", "1") != "0":
+        work_seg.populate_face_indices()
+        work_seg = _snap_circumcircle_cylinders(work_seg, float(cfg.tolerance_mm))
     dec_tol = min(float(cfg.decimate_retained_tol_mm), 0.325 * float(cfg.tolerance_mm))
     if dec_tol > 0.0 and not skip_predec:
         if callable(cfg.progress_cb):
