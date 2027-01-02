@@ -23,7 +23,7 @@ from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepTools import BRepTools, BRepTools_ReShape
 from OCP.GProp import GProp_GProps
-from OCP.Geom import Geom_Circle
+from OCP.Geom import Geom_Circle, Geom_TrimmedCurve
 from OCP.GeomAbs import GeomAbs_Circle
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
@@ -51,6 +51,10 @@ def _fast_cache():
 
 def _fast_verify():
     return os.environ.get("WAVE6_UNIFY_FAST_VERIFY", "1") == "1"
+
+
+def _unify_wave21():
+    return os.environ.get("WAVE6_UNIFY_WAVE21", "1") != "0"
 
 
 def _map(shape, kind):
@@ -346,6 +350,7 @@ def _rim_vertices(shape, groups):
     """Whitelist artificial joints on complete, unbranched outer circular rims."""
     # Copies preserve exact coordinates. A new vertex introduced by sewing,
     # or a coincident point from a vetoed group, is never a removal candidate.
+    wave21 = _unify_wave21()
     allowed, blocked = set(), set()
     for group in groups:
         target = allowed if group.removable else blocked
@@ -422,13 +427,17 @@ def _rim_vertices(shape, groups):
                     break
             else:
                 # Keep both arcs when the two surfaces require distinct seam
-                # vertices. Only one seam anchor may remain on a full circle.
-                if (starts == ends and len(starts) == len(arcs) and len(joints) == len(arcs) - 1
-                        and math.isclose(span, math.tau, rel_tol=_REL)):
+                # vertices. Under wave21, still collapse pure degree-2 interior
+                # joints between retained seam anchors on complete rings.
+                if (starts == ends and len(starts) == len(arcs)
+                        and math.isclose(span, math.tau, rel_tol=_REL)
+                        and (len(joints) == len(arcs) - 1
+                             or (wave21 and 1 <= len(joints) < len(arcs) - 1))):
                     yield from joints
 
 
 def _merge_circles(shape, groups):
+    wave21 = _unify_wave21()
     joints = list(_rim_vertices(shape, groups))
     if not joints:
         return shape, 0
@@ -489,17 +498,27 @@ def _merge_circles(shape, groups):
         if (a.GetType() != GeomAbs_Circle or b.GetType() != GeomAbs_Circle
                 or not _same_circle(a.Circle(), b.Circle())):
             raise ValueError("circle_support")
-        if not isinstance(BRep_Tool.Curve_s(dst, 0., 0.), Geom_Circle):
+        dst_curve = BRep_Tool.Curve_s(dst, 0., 0.)
+        if wave21 and isinstance(dst_curve, Geom_TrimmedCurve):
+            dst_curve = dst_curve.BasisCurve()
+        if not isinstance(dst_curve, Geom_Circle):
             raise ValueError("circle_type")
         if not new.Contains(dst) or not any(vertices.Contains(v) for v in _map(edge, TopAbs_VERTEX)):
             raise ValueError("circle_joint")
         replaced[new.FindIndex(dst)] += a.LastParameter() - a.FirstParameter()
     for i, item in enumerate(new, 1):
         if not old.Contains(item) and i not in copies:
-            curve = BRepAdaptor_Curve(TopoDS.Edge_s(item))
-            if (not math.isclose(replaced[i], math.tau, rel_tol=_REL)
-                    or not math.isclose(curve.LastParameter() - curve.FirstParameter(), math.tau, rel_tol=_REL)
-                    or not BRep_Tool.IsClosed_s(item)):
+            edge = TopoDS.Edge_s(item)
+            curve = BRepAdaptor_Curve(edge)
+            span = curve.LastParameter() - curve.FirstParameter()
+            if math.isclose(span, math.tau, rel_tol=_REL):
+                if (not math.isclose(replaced[i], math.tau, rel_tol=_REL)
+                        or not BRep_Tool.IsClosed_s(edge)):
+                    raise ValueError("circle_span")
+            elif (not wave21 or not (0. < span < math.tau)
+                  or not math.isclose(replaced[i], span, rel_tol=_REL)
+                  or vertices.Contains(TopExp.FirstVertex_s(edge))
+                  or vertices.Contains(TopExp.LastVertex_s(edge))):
                 raise ValueError("circle_span")
     remaining = _map(merged, TopAbs_VERTEX)
     original = _map(shape, TopAbs_VERTEX)

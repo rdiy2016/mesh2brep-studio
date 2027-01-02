@@ -21,6 +21,11 @@ from .core_pipeline_passes import (
     HierarchicalMergePass,
     StrictFinalizeAndGuardPass,
 )
+from .coplanar_recovery_passes import (
+    AnchoredPlanarFacetPass,
+    CoplanarSubfacetPass,
+    CreaseSplitAnalyticPass,
+)
 from .fast_single_primitive_pass import FastSinglePrimitivePass
 from .residual_strip_pass import ResidualStripPass
 from .anchored_quad_pass import AnchoredQuadPass
@@ -48,6 +53,9 @@ def create_default_seg_registry(extra_passes: list[Any] | None = None) -> SegPas
         StrictFinalizeAndGuardPass(),
         AnchoredQuadPass(),
         ResidualStripPass(),
+        CreaseSplitAnalyticPass(),
+        AnchoredPlanarFacetPass(),
+        CoplanarSubfacetPass(),
     )
     for ep in (*builtin, *(extra_passes or [])):
         if str(getattr(ep, "name", "")) not in disabled:
@@ -56,11 +64,14 @@ def create_default_seg_registry(extra_passes: list[Any] | None = None) -> SegPas
 
 
 __all__ = [
+    "AnchoredPlanarFacetPass",
     "AnchoredQuadPass",
     "AntiStripShreddingPass",
     "CoaxialMeridianSplitPass",
     "CoaxialNarrowArcConePass",
     "CompositeVsaDecomposePass",
+    "CoplanarSubfacetPass",
+    "CreaseSplitAnalyticPass",
     "FastSinglePrimitivePass",
     "HierarchicalMergePass",
     "ResidualStripPass",

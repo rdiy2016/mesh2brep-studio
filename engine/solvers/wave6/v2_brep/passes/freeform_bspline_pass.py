@@ -52,7 +52,7 @@ from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FORWARD, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Iterator
+from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Iterator, TopoDS_Wire
 from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
 
@@ -798,6 +798,251 @@ def _clamped_axis(sites):
     return np.convolve(full[1:-1], np.ones(3) / 3., mode="valid"), knots, mults
 
 
+def _eval_tensor_bspline(sp_u, sp_v, u: np.ndarray, v: np.ndarray, coef_2d: np.ndarray) -> np.ndarray:
+    """Evaluate a tensor-product B-spline surface at paired coordinates (u, v)."""
+    bu = sp_u(np.clip(u, 0.0, 1.0))
+    bv = sp_v(np.clip(v, 0.0, 1.0))
+    return np.einsum("ni,ij,nj->n", bu, coef_2d, bv)
+
+
+def _fillet_patch_fit(
+    all_vpos_fn,
+    source_verts: np.ndarray | None,
+    comp_tris: list[tuple[int, int, int]],
+    charts_loops: list[list[list[int]]],
+    z_hat: np.ndarray,
+    tol_mm: float,
+):
+    """Fit one clamped multi-span bicubic B-spline heightfield shared by all charts.
+
+    Handles high-density variable-spine corner fillets and smooth curved blends
+    that exceed global degree-5 Bernstein capacity without relaxing accuracy or
+    smoothness gates. Uses arc-length adaptive boundary sampling so long straight
+    boundary edges stay tightly pinned, thin-plate bending regularization scaled
+    dimensionlessly, dense boundary verification, centroid normal-angle verification,
+    optional Stage-1 source vertex verification, and a 20% interior-vertex holdout CV.
+    """
+    from scipy.interpolate import BSpline
+    from scipy.sparse import csr_matrix, diags, eye, kron, vstack
+    from scipy.sparse.linalg import spsolve
+
+    if not math.isfinite(tol_mm) or tol_mm <= 0.0 or len(comp_tris) < 24:
+        return None
+    int_budget = min(0.55 * tol_mm, 0.011)
+    bnd_budget = min(0.35 * tol_mm, 0.0068)
+
+    tri_arr = np.asarray(comp_tris, dtype=np.int64)
+    vids, local = np.unique(tri_arr, return_inverse=True)
+    local = local.reshape(-1, 3)
+    pts = np.asarray([all_vpos_fn(int(vid)) for vid in vids], dtype=np.float64)
+    if not np.isfinite(pts).all():
+        return None
+
+    bnd_seg_set: set[tuple[int, int]] = set()
+    for loops in charts_loops:
+        for lp in loops:
+            nl = len(lp)
+            for i in range(nl):
+                u_v, w_v = lp[i], lp[(i + 1) % nl]
+                bnd_seg_set.add((u_v, w_v) if u_v < w_v else (w_v, u_v))
+    if not bnd_seg_set:
+        return None
+    bnd_vids_set = {vid for seg_e in bnd_seg_set for vid in seg_e}
+    all_vids = sorted(set(vids.tolist()) | bnd_vids_set)
+    all_pts = np.asarray([all_vpos_fn(int(vid)) for vid in all_vids], dtype=np.float64)
+    if not np.isfinite(all_pts).all():
+        return None
+
+    a, b, c = pts[local].transpose(1, 0, 2)
+    cr = np.cross(b - a, c - a)
+    ln = np.linalg.norm(cr, axis=1)
+    if np.any(ln <= 1e-12):
+        return None
+    n_tri = cr / ln[:, None]
+
+    c0 = all_pts.mean(axis=0)
+    flat = all_pts - c0
+    flat -= np.outer(flat @ z_hat, z_hat)
+    _, _, vh = np.linalg.svd(flat, full_matrices=False)
+    x_hat = vh[0] - (vh[0] @ z_hat) * z_hat
+    xn = float(np.linalg.norm(x_hat))
+    if xn <= 1e-12:
+        return None
+    x_hat /= xn
+    y_hat = np.cross(z_hat, x_hat)
+    yn = float(np.linalg.norm(y_hat))
+    if yn <= 1e-12:
+        return None
+    y_hat /= yn
+    frame = np.vstack((x_hat, y_hat, z_hat))
+
+    xy_all = (all_pts - c0) @ frame[:2].T
+    xy_min = xy_all.min(axis=0)
+    xy_max = xy_all.max(axis=0)
+    span = xy_max - xy_min
+    if float(np.min(span)) < max(tol_mm, 1e-3):
+        return None
+    pad = 0.03 * span
+    lengths = span + 2.0 * pad
+    origin = c0 + (xy_min[0] - pad[0]) * x_hat + (xy_min[1] - pad[1]) * y_hat
+
+    def _uvz(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        loc = (arr - origin) @ frame.T
+        return loc[..., 0] / lengths[0], loc[..., 1] / lengths[1], loc[..., 2]
+
+    # Arc-length adaptive sampling along every boundary/cut segment
+    b_step = max(float(np.min(lengths)) * 0.015, tol_mm)
+    bnd_segs = sorted(bnd_seg_set)
+    p0b = np.asarray([all_vpos_fn(u_v) for u_v, _ in bnd_segs], dtype=np.float64)
+    p1b = np.asarray([all_vpos_fn(w_v) for _, w_v in bnd_segs], dtype=np.float64)
+    elens = np.linalg.norm(p1b - p0b, axis=1)
+    b_fit_list: list[np.ndarray] = []
+    b_chk_list: list[np.ndarray] = []
+    for p0, p1, el in zip(p0b, p1b, elens):
+        nf = max(1, min(64, int(math.ceil(float(el) / b_step))))
+        if nf > 1:
+            t_f = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+            b_fit_list.append(p0[None] * (1.0 - t_f)[:, None] + p1[None] * t_f[:, None])
+        else:
+            b_fit_list.append((0.5 * (p0 + p1))[None])
+        nc = max(8, min(128, nf * 2))
+        t_c = np.linspace(0.0, 1.0, nc + 1)[1:-1]
+        b_chk_list.append(p0[None] * (1.0 - t_c)[:, None] + p1[None] * t_c[:, None])
+    b_fit_pts = np.vstack(b_fit_list)
+    b_chk_pts = np.vstack(b_chk_list)
+
+    # Interior samples: centroids + edge midpoints (+ arc-length subdiv on long interior edges)
+    tc = (a + b + c) / 3.0
+    int_extra_list: list[np.ndarray] = [tc]
+    for p0, p1 in ((a, b), (b, c), (c, a)):
+        int_extra_list.append(0.5 * (p0 + p1))
+        el = np.linalg.norm(p1 - p0, axis=1)
+        long_idx = np.where(el > 4.0 * b_step)[0]
+        for li in long_idx:
+            nf = min(32, int(math.ceil(float(el[li]) / (2.0 * b_step))))
+            tf = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+            int_extra_list.append(p0[li][None] * (1.0 - tf)[:, None] + p1[li][None] * tf[:, None])
+    int_extra_pts = np.vstack(int_extra_list)
+
+    is_bv = np.asarray([int(vid) in bnd_vids_set for vid in all_vids], dtype=bool)
+    u_v, v_v, z_v = _uvz(all_pts)
+    bfu, bfv, bfz = _uvz(b_fit_pts)
+    bcu, bcv, bcz = _uvz(b_chk_pts)
+    eu, ev, ez = _uvz(int_extra_pts)
+    tu, tv, _ = _uvz(tc)
+    n_loc = n_tri @ frame.T
+
+    all_u = np.concatenate((u_v, bfu, eu))
+    all_v = np.concatenate((v_v, bfv, ev))
+    all_z = np.concatenate((z_v, bfz, ez))
+    if np.min(all_u) < 0.0 or np.max(all_u) > 1.0 or np.min(all_v) < 0.0 or np.max(all_v) > 1.0:
+        return None
+    weights = np.concatenate((
+        np.where(is_bv, 8.0, 2.0),
+        np.full(len(bfu), 8.0, dtype=np.float64),
+        np.full(len(eu), 1.0, dtype=np.float64),
+    ))
+    is_bnd = np.zeros(len(all_u), dtype=bool)
+    is_bnd[:len(u_v)] = is_bv
+    is_bnd[len(u_v):len(u_v) + len(bfu)] = True
+    z_ptp = float(np.ptp(z_v))
+    pole_cap = 10.0 * max(z_ptp, tol_mm) + 10.0 * tol_mm
+
+    # Optional Stage-1 source vertex verification data
+    src_uvz = None
+    if source_verts is not None:
+        n_src = len(source_verts)
+        src_mask = vids < n_src
+        if np.any(src_mask):
+            src_pts = source_verts[vids[src_mask]]
+            if np.isfinite(src_pts).all():
+                su_s, sv_s, sz_s = _uvz(src_pts)
+                if np.min(su_s) >= 0.0 and np.max(su_s) <= 1.0 and np.min(sv_s) >= 0.0 and np.max(sv_s) <= 1.0:
+                    src_uvz = (su_s, sv_s, sz_s)
+
+    aspect = float(lengths[0] / max(lengths[1], 1e-6))
+    sqrt_asp = math.sqrt(max(min(aspect, 16.0), 1.0 / 16.0))
+    candidates: list[tuple[int, int]] = []
+    for base_n in (4, 6, 8, 10, 12, 16):
+        nu = max(4, min(24, int(round(base_n * sqrt_asp))))
+        nv = max(4, min(24, int(round(base_n / sqrt_asp))))
+        if (nu, nv) not in candidates:
+            candidates.append((nu, nv))
+
+    int_vert_idx = np.where(~is_bv)[0]
+    for nu, nv in candidates:
+        sites_u = np.linspace(0.0, 1.0, nu + 1)[1:-1]
+        sites_v = np.linspace(0.0, 1.0, nv + 1)[1:-1]
+        ku = np.r_[[0.0] * 4, sites_u, [1.0] * 4]
+        kv = np.r_[[0.0] * 4, sites_v, [1.0] * 4]
+        su, sv = len(ku) - 4, len(kv) - 4
+        if len(all_vids) < max(24, (su * sv) // 2):
+            continue
+        sp_u = BSpline(ku, np.eye(su), 3)
+        sp_v = BSpline(kv, np.eye(sv), 3)
+        sx = float(np.min(lengths)) / float(lengths[0])
+        sy = float(np.min(lengths)) / float(lengths[1])
+        d1u = csr_matrix(sp_u.derivative(1).c[:su - 1] * sx)
+        d2u = csr_matrix(sp_u.derivative(2).c[:su - 2] * (sx * sx))
+        d1v = csr_matrix(sp_v.derivative(1).c[:sv - 1] * sy)
+        d2v = csr_matrix(sp_v.derivative(2).c[:sv - 2] * (sy * sy))
+        bend = vstack([kron(d2u, eye(sv)), kron(eye(su), d2v), math.sqrt(2.0) * kron(d1u, d1v)]).tocsr()
+        btb = bend.T @ bend
+        design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
+        w_mat = diags(weights)
+        dtwd = design.T @ w_mat @ design
+        dtwz = design.T @ (w_mat @ all_z)
+        for lam in (1e-6, 3e-7):
+            try:
+                coeffs = spsolve((dtwd + lam * btb).tocsc(), dtwz)
+            except Exception:
+                continue
+            if not np.isfinite(coeffs).all() or float(np.ptp(coeffs)) > pole_cap:
+                continue
+            err = np.abs(design @ coeffs - all_z)
+            max_i = float(err[~is_bnd].max()) if np.any(~is_bnd) else 0.0
+            max_b = float(err[is_bnd].max()) if np.any(is_bnd) else 0.0
+            if max_i > int_budget or max_b > bnd_budget:
+                continue
+            coef_2d = coeffs.reshape(su, sv)
+            # Dense arc-length boundary check
+            b_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, bcu, bcv, coef_2d) - bcz)
+            if float(b_err.max()) > bnd_budget:
+                continue
+            # Stage-1 original vertex check
+            if src_uvz is not None:
+                s_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, src_uvz[0], src_uvz[1], coef_2d) - src_uvz[2])
+                if float(s_err.max()) > max(int_budget, 0.70 * tol_mm):
+                    continue
+            # Exact centroid normal-angle check
+            dbu = sp_u.derivative(1)(tu)
+            bu_t = sp_u(tu)
+            dbv = sp_v.derivative(1)(tv)
+            bv_t = sp_v(tv)
+            du_c = np.einsum("ni,ij,nj->n", dbu, coef_2d, bv_t) / float(lengths[0])
+            dv_c = np.einsum("ni,ij,nj->n", bu_t, coef_2d, dbv) / float(lengths[1])
+            n_s = np.column_stack((-du_c, -dv_c, np.ones_like(du_c)))
+            n_s /= np.linalg.norm(n_s, axis=1, keepdims=True)
+            ang = np.degrees(np.arccos(np.clip(np.sum(n_s * n_loc, axis=1), -1.0, 1.0)))
+            if float(ang.max()) > 8.0 or float(np.percentile(ang, 99)) > 5.0 or float(np.median(ang)) > 2.5:
+                continue
+            # Deterministic 20% interior-vertex holdout cross-validation
+            if len(int_vert_idx) >= 5:
+                ho_mask = np.zeros(len(all_u), dtype=bool)
+                ho_mask[int_vert_idx[::5]] = True
+                w_tr = diags(np.where(ho_mask, 0.0, weights))
+                try:
+                    coef_ho = spsolve((design.T @ w_tr @ design + lam * btb).tocsc(), design.T @ (w_tr @ all_z))
+                except Exception:
+                    continue
+                if not np.isfinite(coef_ho).all():
+                    continue
+                if float(np.abs(design[ho_mask] @ coef_ho - all_z[ho_mask]).max()) > int_budget:
+                    continue
+            return origin, frame, lengths, coeffs, (sites_u, sites_v), _uvz
+    return None
+
+
 def _build_bspline_height_surface(
     origin: np.ndarray,
     frame: np.ndarray,
@@ -1138,6 +1383,7 @@ class FreeformBSplinePass:
             return {"applied": 0, "rolled_back": 0, "notes": "no eligible freeform patches"}
         smooth = os.getenv("WAVE6_BSPLINE_SMOOTH_BOUNDARIES", "1") != "0"
         saddle = os.getenv("WAVE6_BSPLINE_SADDLE_FIT", "1") != "0"
+        fillet_patch = os.getenv("WAVE6_BSPLINE_FILLET_PATCH", "1") != "0"
         pinched = []
         get_vertex = ctx.helpers["get_vertex"]
         get_chord_edge = ctx.helpers["get_chord_edge"]
@@ -1277,6 +1523,70 @@ class FreeformBSplinePass:
                         out_halves.append(sub)
             return out_halves if len(out_halves) >= 2 else []
 
+        def _try_fillet_multiknot(comp_ids: list[int], z_hat: np.ndarray, is_pinched: bool) -> bool:
+            if not fillet_patch or len(comp_ids) < 24 or len(comp_ids) > 20000:
+                return False
+            comp_tris = [pool[pi][2] for pi in comp_ids]
+            # Refuse to cut across non-manifold edges or already-absorbed edges
+            for i in comp_ids:
+                a, b, c = pool[i][2]
+                for u_e, w_e in ((a, b), (b, c), (c, a)):
+                    ek = (u_e, w_e) if u_e < w_e else (w_e, u_e)
+                    if len(edge_to_pool[ek]) > 2 or ek in ctx.absorbed_edges:
+                        return False
+            if is_pinched:
+                # Verify internal edges are plain unsubdivided, unprotected chords
+                dir_e: set[tuple[int, int]] = set()
+                for a, b, c in comp_tris:
+                    for u_e, w_e in ((a, b), (b, c), (c, a)):
+                        if (w_e, u_e) in dir_e:
+                            dir_e.remove((w_e, u_e))
+                        else:
+                            dir_e.add((u_e, w_e))
+                for a, b, c in comp_tris:
+                    for u_e, w_e in ((a, b), (b, c), (c, a)):
+                        if (u_e, w_e) in dir_e:
+                            continue
+                        ek = (u_e, w_e) if u_e < w_e else (w_e, u_e)
+                        if (ek in ctx.curved_subdiv_chains or ek in ctx.analytic_boundary_edges
+                                or ek in ctx.prot_set):
+                            return False
+                raw_charts = _saddle_charts(comp_tris)
+                if not raw_charts:
+                    return False
+                charts_spec: list[tuple[list[int], list[list[int]]]] = []
+                for idx_list, raw_lps in raw_charts:
+                    if len(idx_list) < 2:
+                        return False
+                    exp_lps = [_expand_loop_with_subdiv(lp, ctx.curved_subdiv_chains) for lp in raw_lps]
+                    if any(len(lp) < 3 or len(set(lp)) < len(lp) for lp in exp_lps):
+                        return False
+                    charts_spec.append(([comp_ids[j] for j in idx_list], exp_lps))
+            else:
+                raw_lps = _extract_directed_loops(comp_tris)
+                if not raw_lps:
+                    return False
+                exp_lps = [_expand_loop_with_subdiv(lp, ctx.curved_subdiv_chains) for lp in raw_lps]
+                if any(len(lp) < 3 or len(set(lp)) < len(lp) for lp in exp_lps):
+                    return False
+                charts_spec = [(comp_ids, exp_lps)]
+
+            source = ctx.seg.vertices if ctx.seg is not None else ctx.verts_snap_arr
+            try:
+                fit_res = _fillet_patch_fit(
+                    _vpos, source, comp_tris, [lps for _, lps in charts_spec], z_hat, tol_mm
+                )
+            except Exception:
+                return False
+            if fit_res is None:
+                return False
+            origin, frame, lengths, coeffs, grid, uvz = fit_res
+            patches = [(grp, lps, float(tri_area[grp].sum())) for grp, lps in charts_spec]
+            return _emit_charts(
+                comp_ids, patches, (origin, frame, lengths, coeffs, uvz),
+                grid=grid, allow_shapefix=True,
+            )
+
         def _try_fit_component(comp_ids: list[int], split_depth: int = 0) -> bool:
             if len(comp_ids) < 4:
                 return False
@@ -1312,6 +1622,9 @@ class FreeformBSplinePass:
 
             raw_loops = _extract_directed_loops(comp_tris)
             if not raw_loops:
+                if fillet_patch and split_depth == 0 and len(comp_ids) > 512:
+                    if _try_fillet_multiknot(comp_ids, z_hat, is_pinched=True):
+                        return True
                 if saddle and split_depth == 0 and 8 <= len(comp_ids) <= 512:
                     pinched.append(comp_ids)
                 return False
@@ -1442,6 +1755,9 @@ class FreeformBSplinePass:
                     break
 
             if best_fit is None:
+                if fillet_patch and split_depth == 0 and len(comp_ids) >= 24:
+                    if _try_fillet_multiknot(comp_ids, z_hat, is_pinched=False):
+                        return True
                 if split_depth < 2 and len(comp_ids) >= 12:
                     halves = _split_comp_pca(comp_ids)
                     ok_any = False
@@ -1465,7 +1781,10 @@ class FreeformBSplinePass:
             surf = _build_bspline_height_surface(origin, frame, lengths, coeffs, deg, grid)
             return _emit(comp_ids, comp_area, surf, _to_uvz, z_hat, outer_lp, hole_lps)
 
-        def _emit(comp_ids, comp_area, surf, _to_uvz, z_hat, outer_lp, hole_lps, undo=None, overrides=None):
+        def _emit(
+            comp_ids, comp_area, surf, _to_uvz, z_hat, outer_lp, hole_lps,
+            undo=None, overrides=None, allow_shapefix=False,
+        ):
             nonlocal applied_faces, consumed_total, rolled_back
 
             # Snapshot shared edge/vertex tolerances for clean transactional rollback on failure!
@@ -1480,7 +1799,15 @@ class FreeformBSplinePass:
                 vertex_gap = {}
                 wires = []
                 for lp in [outer_lp, *hole_lps]:
-                    wm = BRepBuilderAPI_MakeWire()
+                    if allow_shapefix:
+                        # Build wire directly so micro-edges shorter than local
+                        # vertex tolerance are never copied or collapsed.
+                        exact_wire = TopoDS_Wire()
+                        occt_builder.MakeWire(exact_wire)
+                        wm = None
+                    else:
+                        exact_wire = None
+                        wm = BRepBuilderAPI_MakeWire()
                     nl = len(lp)
                     for ki in range(nl):
                         u_v, v_v = lp[ki], lp[(ki + 1) % nl]
@@ -1554,10 +1881,17 @@ class FreeformBSplinePass:
                             if need_vtol > float(BRep_Tool.Tolerance_s(tv_ep)):
                                 occt_builder.UpdateVertex(tv_ep, need_vtol)
 
-                        wm.Add(ed)
-                    if not wm.IsDone():
-                        raise ValueError("bspline_wire_failed")
-                    wires.append(wm.Wire())
+                        if wm is None:
+                            occt_builder.Add(exact_wire, ed)
+                        else:
+                            wm.Add(ed)
+                    if wm is None:
+                        exact_wire.Closed(True)
+                        wires.append(exact_wire)
+                    else:
+                        if not wm.IsDone():
+                            raise ValueError("bspline_wire_failed")
+                        wires.append(wm.Wire())
 
                 fm = BRepBuilderAPI_MakeFace(surf, wires[0], True)
                 for hw in wires[1:]:
@@ -1580,9 +1914,14 @@ class FreeformBSplinePass:
                         face = TopoDS.Face_s(face.Reversed())
 
                 if not BRepCheck_Analyzer(face).IsValid():
-                    if undo is not None:
+                    if undo is not None and not allow_shapefix:
                         raise ValueError("saddle_face_invalid")
                     ffx = ShapeFix_Face(face)
+                    if allow_shapefix:
+                        # Preserve exact trimmed wires and shared edge identities;
+                        # only fix tolerance/orientation flags on multi-span faces.
+                        ffx.FixAddNaturalBoundMode = 0
+                        ffx.FixSmallAreaWireMode = 0
                     ffx.Perform()
                     cand_f = ffx.Face()
                     if BRepCheck_Analyzer(cand_f).IsValid():
@@ -1685,7 +2024,7 @@ class FreeformBSplinePass:
                 patches.append((group, loops, float(tri_area[group].sum())))
             _emit_charts(ids, patches, model)
 
-        def _emit_charts(ids, charts, model, overrides=None):
+        def _emit_charts(ids, charts, model, overrides=None, grid=None, allow_shapefix=False):
             nonlocal applied_faces, consumed_total, rolled_back
             origin, frame, lengths, poles, uvz = model
             start = len(ctx.retained_faces)
@@ -1709,8 +2048,11 @@ class FreeformBSplinePass:
                         raise ValueError("saddle_trim_orientation")
                     # Distinct OCCT supports avoid aliasing the two pcurves
                     # on a shared cut. Identical poles guarantee C1 continuity.
-                    surf = _build_bspline_height_surface(origin, frame, lengths, poles, 3)
-                    if not _emit(group, area, surf, uvz, frame[2], outer[0], holes, undo, overrides):
+                    surf = _build_bspline_height_surface(origin, frame, lengths, poles, 3, grid=grid)
+                    if not _emit(
+                        group, area, surf, uvz, frame[2], outer[0], holes,
+                        undo, overrides, allow_shapefix=allow_shapefix,
+                    ):
                         raise ValueError("saddle_trim_failed")
             except Exception:
                 _undo_charts(occt_builder, undo)

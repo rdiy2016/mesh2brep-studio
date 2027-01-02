@@ -18,6 +18,7 @@ from OCP.GeomAbs import GeomAbs_Line
 from OCP.GeomAPI import GeomAPI_IntSS
 from OCP.GeomProjLib import GeomProjLib
 from OCP.IntAna import IntAna_QuadQuadGeo
+from OCP import Standard as _OCCT_Std
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_VERTEX, TopAbs_FORWARD, TopAbs_REVERSED
 from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
@@ -32,6 +33,28 @@ from ..geometry import intersect_analytic_surfaces
 
 _TYPES = (Geom_Line, Geom_Circle, Geom_Ellipse, Geom_Hyperbola, Geom_Parabola)
 _SUPPORTS = {"Plane", "Cylinder", "Cone", "Sphere", "Torus"}
+_BASE_ERRORS = (ValueError, RuntimeError, ArithmeticError)
+_OCCT_ERRORS = tuple(
+    getattr(_OCCT_Std, _name)
+    for _name in (
+        "Standard_Failure", "Standard_OutOfRange", "Standard_RangeError",
+        "Standard_DomainError", "Standard_ConstructionError", "Standard_DimensionError",
+        "Standard_DimensionMismatch", "Standard_DivideByZero", "Standard_NegativeValue",
+        "Standard_NoMoreObject", "Standard_NoSuchObject", "Standard_NotImplemented",
+        "Standard_NullObject", "Standard_NullValue", "Standard_NumericError",
+        "Standard_Overflow", "Standard_ProgramError", "Standard_TypeMismatch",
+        "Standard_MultiplyDefined", "Standard_Underflow",
+    )
+    if hasattr(_OCCT_Std, _name)
+)
+
+
+def _wave21() -> bool:
+    return os.environ.get("WAVE6_EXACT_CURVE_WAVE21", "1") != "0"
+
+
+def _fit_errors():
+    return _BASE_ERRORS + _OCCT_ERRORS if _wave21() else _BASE_ERRORS
 
 
 def _kind(face):
@@ -253,7 +276,13 @@ def _surface_branches(surfaces, cache, *, key=None):
                 if isinstance(curve, Geom_TrimmedCurve):
                     curve = curve.BasisCurve()
                 if isinstance(curve, Geom_BSplineCurve):
-                    branches.append(_Branch(curve))
+                    if _wave21():
+                        try:
+                            branches.append(_Branch(curve))
+                        except _fit_errors():
+                            continue
+                    else:
+                        branches.append(_Branch(curve))
         cache[key] = branches
     return cache[key]
 
@@ -282,7 +311,7 @@ def trimmed_intersections(surfaces, points, tol, cache):
         return []
     try:
         branches = _surface_branches(surfaces, cache, key=tuple(map(_branch_key, surfaces)))
-    except (RuntimeError, ValueError, ArithmeticError):
+    except _fit_errors():
         return []
     trims = []
     for branch in branches:
@@ -290,7 +319,7 @@ def trimmed_intersections(surfaces, points, tol, cache):
             proj = branch.project(points, min(2e-4, .01 * tol))
             if proj is not None:
                 trims.append(_trim_branch(branch.curve, proj[0], points))
-        except (RuntimeError, ValueError, ArithmeticError):
+        except _fit_errors():
             continue
     return trims
 
@@ -321,7 +350,7 @@ def polynomial_arc(curve, points, precision):
         if poly.IsRational() or not poly.IsCN(2):
             return None
         return _trim_branch(poly, ts, points)
-    except (RuntimeError, ValueError, ArithmeticError):
+    except _fit_errors():
         return None
 
 
@@ -479,7 +508,7 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
     curved = min(2e-4, .01 * tol)
     try:
         curves = list(_intersections(faces, units, pts, kinds))
-    except (RuntimeError, ValueError, ArithmeticError):
+    except _fit_errors():
         failures["intersection"] += 1
         curves = []
 
@@ -508,7 +537,7 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
         if general:
             try:
                 yield from _branches(faces, cache)
-            except (RuntimeError, ValueError, ArithmeticError):
+            except _fit_errors():
                 failures["IntSS"] += 1
         yield from (lines if lines is not None else _straight(points, straight))
 
@@ -531,7 +560,7 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
                     continue
                 limit = min(cap, 1.5 * (straight if line else curved))
                 edge = _make_edge(curve, ts, vs[a:b+1], es[a:b], faces, limit, tolerances)
-            except (ValueError, RuntimeError, ArithmeticError) as exc:
+            except _fit_errors() as exc:
                 failures[str(exc)[:30]] += 1
                 continue
             # ReShape propagates the orientation of the replaced edge to
@@ -589,7 +618,7 @@ def _filter_areas(faces, changes, failures, *, check_faces=False, areas=None):
         if (_area_ok(face, TopoDS.Face_s(new), areas[i])
                 and (not check_faces or BRepCheck_Analyzer(new).IsValid())):
             kept.extend(batch)
-        elif len(batch) > 1 and len(batch) * 32 > len(indices):
+        elif len(batch) > 1 and (_wave21() or len(batch) * 32 > len(indices)):
             mid = len(batch) // 2
             accept(batch[:mid])
             accept(batch[mid:])
@@ -714,7 +743,7 @@ def _compact(ctx):
             dev = _deviation(ctx, candidate, mesh, index, samples)
             if any(new > min(tol, old + .05 * tol) for old, new in zip(baseline, dev)):
                 raise ValueError("deviation_growth")
-        except (ValueError, RuntimeError) as exc:
+        except ((ValueError, RuntimeError) + _OCCT_ERRORS if _wave21() else (ValueError, RuntimeError)) as exc:
             failures[str(exc)[:30]] += 1
             # A single invalid wire can exhaust the global retry limit and
             # strand unrelated chains. Isolate failures on incident faces,
