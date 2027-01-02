@@ -147,6 +147,12 @@ class OperatorRegistry:
             added_sys_path = True
         try:
             importlib.invalidate_caches()
+            try:
+                pyc_path = Path(importlib.util.cache_from_source(str(entry)))
+                if pyc_path.exists():
+                    pyc_path.unlink()
+            except Exception:
+                pass
             spec = importlib.util.spec_from_file_location(mod_name, str(entry))
             if not spec or not spec.loader:
                 raise RuntimeError(f"Unable to load Python module spec from {entry}")
@@ -429,6 +435,9 @@ class OperatorRegistry:
         for k in list(sys.modules.keys()):
             if k.startswith("mesh2brep_op_"):
                 sys.modules.pop(k, None)
+        for cache_dir in self.operators_dir.rglob("__pycache__"):
+            if cache_dir.is_dir():
+                shutil.rmtree(cache_dir, ignore_errors=True)
         importlib.invalidate_caches()
 
         reg = self._load()
