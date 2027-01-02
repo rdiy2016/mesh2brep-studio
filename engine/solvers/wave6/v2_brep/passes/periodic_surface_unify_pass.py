@@ -57,6 +57,10 @@ def _unify_wave21():
     return os.environ.get("WAVE6_UNIFY_WAVE21", "1") != "0"
 
 
+def _circle_bisect_w22():
+    return os.environ.get("WAVE6_UNIFY_CIRCLE_BISECT_W22", "1") != "0"
+
+
 def _map(shape, kind):
     result = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, kind, result)
@@ -346,8 +350,8 @@ def _same_circle(a, b):
             and a.Axis().Direction().IsParallel(b.Axis().Direction(), _REL))
 
 
-def _rim_vertices(shape, groups):
-    """Whitelist artificial joints on complete, unbranched outer circular rims."""
+def _rim_joint_groups(shape, groups):
+    """Group whitelisted artificial joints per unique complete outer circular rim."""
     # Copies preserve exact coordinates. A new vertex introduced by sewing,
     # or a coincident point from a vetoed group, is never a removal candidate.
     wave21 = _unify_wave21()
@@ -359,12 +363,14 @@ def _rim_vertices(shape, groups):
                 target.add(BRep_Tool.Pnt_s(TopoDS.Vertex_s(v)).Coord())
     allowed -= blocked
     if not allowed:
-        return
+        return []
     faces = _map(shape, TopAbs_FACE)
     owners = TopTools_IndexedDataMapOfShapeListOfShape()
     incident = TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, owners)
     TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_VERTEX, TopAbs_EDGE, incident)
+    ring_groups = []
+    seen_verts = set()
     for face in map(TopoDS.Face_s, faces):
         if (_kind(face) not in ("Cone", "Cylinder") or _map(face, TopAbs_WIRE).Extent() != 1
                 or not _has_seam(face)
@@ -433,14 +439,24 @@ def _rim_vertices(shape, groups):
                         and math.isclose(span, math.tau, rel_tol=_REL)
                         and (len(joints) == len(arcs) - 1
                              or (wave21 and 1 <= len(joints) < len(arcs) - 1))):
-                    yield from joints
+                    deduped = []
+                    for jv in joints:
+                        vid = incident.FindIndex(jv)
+                        if vid not in seen_verts:
+                            seen_verts.add(vid)
+                            deduped.append(jv)
+                    if deduped:
+                        ring_groups.append(deduped)
+    return ring_groups
 
 
-def _merge_circles(shape, groups):
-    wave21 = _unify_wave21()
-    joints = list(_rim_vertices(shape, groups))
-    if not joints:
-        return shape, 0
+def _rim_vertices(shape, groups):
+    """Whitelist artificial joints on complete, unbranched outer circular rims."""
+    for ring_joints in _rim_joint_groups(shape, groups):
+        yield from ring_joints
+
+
+def _merge_circle_joints(shape, joints, *, wave21):
     # Even with safe input enabled, OCCT can update endpoint tolerances while
     # fixing pcurves. Isolate the face-only result for a clean retry.
     copy = BRepBuilderAPI_Copy(shape, True, False)
@@ -531,6 +547,74 @@ def _merge_circles(shape, groups):
     if not math.isclose(_area(shape), _area(merged), rel_tol=1e-9):
         raise ValueError("circle_area")
     return merged, old.Extent() - new.Extent()
+
+
+def _merge_circles(shape, groups, *, bisect_info=None):
+    wave21 = _unify_wave21()
+    if _circle_bisect_w22():
+        ring_groups = _rim_joint_groups(shape, groups)
+    else:
+        raw = list(_rim_vertices(shape, groups))
+        ring_groups = [raw] if raw else []
+    if not ring_groups:
+        return shape, 0
+    all_joints = [v for grp in ring_groups for v in grp]
+    try:
+        return _merge_circle_joints(shape, all_joints, wave21=wave21)
+    except Exception as exc:
+        if not _circle_bisect_w22():
+            raise
+        first_error = str(exc)
+        accepted: list[Any] = []
+        best: tuple[Any, int] | None = None
+        skipped = 0
+        attempts = 1
+        max_attempts = max(12, min(32, 2 * len(all_joints)))
+
+        def isolate(units: list[list[Any]]) -> None:
+            nonlocal best, skipped, attempts
+            if not units:
+                return
+            if attempts >= max_attempts:
+                skipped += sum(len(u) for u in units)
+                return
+            trial_joints = accepted + [v for u in units for v in u]
+            attempts += 1
+            try:
+                cand, cnt = _merge_circle_joints(shape, trial_joints, wave21=wave21)
+            except Exception:
+                if len(units) > 1:
+                    mid = len(units) // 2
+                    isolate(units[:mid])
+                    isolate(units[mid:])
+                elif len(units[0]) > 1 and attempts < max_attempts:
+                    # Bisect individual joints within a single failing ring.
+                    isolate([[v] for v in units[0]])
+                else:
+                    skipped += len(units[0])
+                return
+            accepted.extend(v for u in units for v in u)
+            best = (cand, cnt)
+
+        if len(ring_groups) > 1:
+            mid = len(ring_groups) // 2
+            isolate(ring_groups[:mid])
+            isolate(ring_groups[mid:])
+        elif len(all_joints) > 1:
+            isolate([[v] for v in all_joints])
+        else:
+            skipped = 1
+
+        if bisect_info is not None:
+            bisect_info.update(
+                first_error=first_error,
+                kept_joints=len(accepted),
+                skipped_joints=skipped,
+                attempts=attempts,
+            )
+        if best is None or best[1] <= 0:
+            raise exc
+        return best
 
 
 def _full_circles(solid):
@@ -951,6 +1035,7 @@ class PeriodicSurfaceUnifyPass:
         merge = os.environ.get("WAVE6_UNIFY_MERGE_CIRCLES", "1") != "0"
         merged = 0
         merge_error = ""
+        bisect_note = ""
         step_base = baseline = None
         reference_bytes = None
 
@@ -1030,20 +1115,28 @@ class PeriodicSurfaceUnifyPass:
             return payload, dev
 
         def attempt(batch):
-            nonlocal method, merged, merge_error
+            nonlocal method, merged, merge_error, bisect_note
             # Always replay from the untouched input so group identities remain stable.
             # Each successful batch exports one candidate. Isolate failures by bisection.
             trial = accepted + batch
             try:
                 base, strategy = _unify(original, trial)
                 count = 0
+                local_bisect = ""
                 if merge:
                     try:
-                        candidate, count = _merge_circles(base, trial)
+                        binfo = {}
+                        candidate, count = _merge_circles(base, trial, bisect_info=binfo)
+                        if binfo.get("skipped_joints"):
+                            local_bisect = (f"{binfo['first_error']}"
+                                            f"(kept={binfo['kept_joints']},"
+                                            f"skipped={binfo['skipped_joints']},"
+                                            f"tries={binfo['attempts']})")
                         if count:
                             payload, dev = verify(candidate, trial, check_circles=True)
                     except Exception as exc:
                         count = 0
+                        local_bisect = ""
                         merge_error = str(exc)
                 if not count:
                     candidate = base
@@ -1065,6 +1158,8 @@ class PeriodicSurfaceUnifyPass:
                 return
             accepted.extend(batch)
             method, merged = strategy, count
+            if local_bisect:
+                bisect_note = local_bisect
             ctx.final_shape, ctx.verified_step, ctx.verified_deviation = candidate, payload, dev
 
         if groups:
@@ -1079,6 +1174,8 @@ class PeriodicSurfaceUnifyPass:
         removed = sum(len(g.faces) - 1 for g in accepted)
         notes = f"{method}, closed={dict(Counter(g.kind for g in accepted))}, removed={removed}, STEP={bool(accepted)}"
         notes += f", circle_joins={merged}"
+        if bisect_note:
+            notes += f", circle_bisect={bisect_note}"
         if merge_error:
             notes += f", circle_rollback={merge_error}"
         return {"applied": len(accepted), "rolled_back": len(failures),

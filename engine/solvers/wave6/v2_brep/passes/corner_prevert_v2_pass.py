@@ -353,6 +353,8 @@ def _rescue_anchored(ctx, patches, counts, accepted):
 
     move, fit = _limits(ctx.seg)
     max_slide = 8 * move
+    coupled_w22 = os.getenv("WAVE6_COUPLED_PAIR_W22", "1") != "0"
+    cap_root_verts = {v for roots in ctx.cap_roots.values() for v in roots}
     fitted = 0
     for r in sorted(targets | cone_trims, key=lambda i: (-len(bv[i] & ctx.vert_conflicts.keys()), i)):
         hits = (bv[r] & ctx.vert_conflicts.keys()) - fixed.keys()
@@ -376,20 +378,106 @@ def _rescue_anchored(ctx, patches, counts, accepted):
             slide = move
             anchors = {v: fixed[v] for v in bv[r] & fixed.keys()
                        if len(inc[v]) != 3 or any(patches[i].kind != "plane" for i in inc[v])}
-        result = _solve(ctx, patches, {r: points}, [r], sorted(bv[r]), anchors, slide)
-        if result is None:
-            continue
-        trial, xyz = result
         unit = patches[r]
-        loop = np.array([xyz[v] for v in unit.outer_loop])
-        if abs(_area(loop - loop[0], trial[r]) - unit.area_mm2) > .04 * unit.area_mm2:
-            continue
-        if accepted and not _safe_motion(ctx, {**accepted, **xyz}, max_slide, fit):
-            continue
-        if _commit(ctx, patches, trial, {r: points}, xyz, slide_limit=slide):
-            fixed.update(xyz)
-            accepted.update(xyz)
+
+        def _try_commit(group_r, samp_r, corners_r, anc_r, sl_r):
+            res_r = _solve(ctx, patches, samp_r, group_r, corners_r, anc_r, sl_r)
+            if res_r is None:
+                return None
+            trial_r, xyz_r = res_r
+            for rg in group_r:
+                ug = patches[rg]
+                lp = np.array([xyz_r[v] for v in ug.outer_loop])
+                if abs(_area(lp - lp[0], trial_r[rg]) - ug.area_mm2) > .04 * ug.area_mm2:
+                    return None
+            if accepted and not _safe_motion(ctx, {**accepted, **xyz_r}, max_slide, fit):
+                return None
+            if _commit(ctx, patches, trial_r, samp_r, xyz_r, slide_limit=sl_r):
+                return xyz_r
+            return None
+
+        committed_xyz = _try_commit([r], {r: points}, sorted(bv[r]), anchors, slide)
+        if committed_xyz is not None:
+            fixed.update(committed_xyz)
+            accepted.update(committed_xyz)
             fitted += 1
+            continue
+
+        # Wave 22 coupled/unpinned 4-surface far-corner rescue:
+        # When an ordinary 4-surface rim_seed far corner (not in cap_roots, accepted, or
+        # retained_verts) forces a small plane to hinge past `fit`, retry releasing ONLY
+        # that corner (first keeping the partner plane fixed; if needed, solving the
+        # small 2-plane pair jointly). Strictly obeys move, fit, area<=4%, _safe_motion, _commit.
+        if coupled_w22 and not unit.hole_loops and len(bv[r]) <= 16:
+            free_far = {
+                v for v in (bv[r] & fixed.keys())
+                if v in ctx.rim_seeds
+                and v not in cap_root_verts
+                and v not in accepted
+                and v not in ctx.retained_verts
+                and len(inc[v]) == 4
+                and any(patches[i].kind != "plane" for i in inc[v])
+            }
+            if free_far:
+                relaxed_anchors = {v: fixed[v] for v in bv[r] & fixed.keys() if v not in free_far}
+                committed_xyz = _try_commit([r], {r: points}, sorted(bv[r]), relaxed_anchors, move)
+                if committed_xyz is not None:
+                    fixed.update(committed_xyz)
+                    accepted.update(committed_xyz)
+                    fitted += 1
+                    continue
+                # Fallback: jointly adjust an adjacent small partner plane sharing a released corner
+                partner_rids = sorted({
+                    i for v in free_far for i in inc[v]
+                    if i != r
+                    and patches[i].kind == "plane"
+                    and counts[i] == 1
+                    and len(bv[i]) <= 16
+                    and not patches[i].hole_loops
+                    and bv[i].isdisjoint(accepted)
+                })
+                for r2 in partner_rids:
+                    pts2 = _samples(ctx, r2, move)
+                    if pts2 is None:
+                        continue
+                    pair_corners = sorted(bv[r] | bv[r2])
+                    pair_free = free_far & bv[r2]
+                    if not pair_free:
+                        continue
+                    pair_anchors = {
+                        v: fixed[v] for v in set(pair_corners) & fixed.keys()
+                        if v not in pair_free
+                    }
+                    committed_xyz = _try_commit(
+                        [r, r2], {r: points, r2: pts2}, pair_corners, pair_anchors, move
+                    )
+                    if committed_xyz is None:
+                        # If a non-cap_root, non-accepted, non-retained rim_seed on the pair
+                        # (e.g. a 3-surface far corner from initial rim seeding) still over-pins
+                        # the hinge past `fit`, release only those uncertified pair rim_seeds
+                        # while keeping ALL cap_roots, accepted, and retained vertices pinned.
+                        pair_rim_free = {
+                            v for v in (set(pair_corners) & fixed.keys())
+                            if v in ctx.rim_seeds
+                            and v not in cap_root_verts
+                            and v not in accepted
+                            and v not in ctx.retained_verts
+                            and len(inc[v]) in (3, 4)
+                            and all(i in (r, r2) or patches[i].kind != "plane" or len(inc[v]) == 3 for i in inc[v])
+                        }
+                        if pair_rim_free > pair_free:
+                            all_rim_anchors = {
+                                v: fixed[v] for v in set(pair_corners) & fixed.keys()
+                                if v not in pair_rim_free
+                            }
+                            committed_xyz = _try_commit(
+                                [r, r2], {r: points, r2: pts2}, pair_corners, all_rim_anchors, move
+                            )
+                    if committed_xyz is not None:
+                        fixed.update(committed_xyz)
+                        accepted.update(committed_xyz)
+                        fitted += 2
+                        break
     return fitted
 
 

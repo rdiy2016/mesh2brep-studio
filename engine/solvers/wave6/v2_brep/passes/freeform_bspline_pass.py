@@ -1043,6 +1043,569 @@ def _fillet_patch_fit(
     return None
 
 
+def _estimate_cyl_axis(
+    pts: np.ndarray,
+    tri_cent: np.ndarray,
+    tri_nrm: np.ndarray,
+    tri_area: np.ndarray,
+    tol_mm: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Estimate a revolution/cylindrical frame (center, axis, u_ax, v_ax, nr_sign).
+
+    Compares position-PCA + algebraic circle fit against Plucker normal-line
+    intersection so both complete rings and partial arcs work universally.
+    """
+    if len(pts) < 12 or len(tri_cent) < 12:
+        return None
+    p0 = pts.mean(axis=0)
+    _, s_p, vh_p = np.linalg.svd(pts - p0, full_matrices=False)
+    if s_p[0] <= 1e-9 or s_p[1] <= 1e-5 * s_p[0]:
+        return None
+
+    cands: list[tuple[np.ndarray, np.ndarray]] = []
+    # Candidate 1: position PCA smallest axis + 2D algebraic circle fit
+    ax1 = vh_p[2] / max(float(np.linalg.norm(vh_p[2])), 1e-12)
+    ref1 = np.array([1.0, 0.0, 0.0]) if abs(ax1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u1 = np.cross(ax1, ref1)
+    u1 /= max(float(np.linalg.norm(u1)), 1e-12)
+    v1 = np.cross(ax1, u1)
+    rel = pts - p0
+    xy = np.column_stack((rel @ u1, rel @ v1))
+    mat_a = np.column_stack((2.0 * xy[:, 0], 2.0 * xy[:, 1], np.ones(len(xy))))
+    try:
+        sol, *_ = np.linalg.lstsq(mat_a, xy[:, 0] ** 2 + xy[:, 1] ** 2, rcond=None)
+        if np.isfinite(sol[:2]).all():
+            cands.append((p0 + sol[0] * u1 + sol[1] * v1, ax1))
+    except np.linalg.LinAlgError:
+        pass
+
+    # Candidate 2: Plucker normal-intersection axis (a . (q x n) + m . n = 0)
+    w = np.maximum(tri_area, 1e-12)
+    sw = np.sqrt(w)[:, None]
+    q_c = tri_cent - p0
+    mat_p = np.cross(q_c, tri_nrm) * sw
+    mat_n = tri_nrm * sw
+    try:
+        ntn = mat_n.T @ mat_n + 1e-12 * np.eye(3)
+        mat_b = np.linalg.pinv(ntn) @ (mat_n.T @ mat_p)
+        mat_q = mat_p - mat_n @ mat_b
+        _, _, vh_q = np.linalg.svd(mat_q, full_matrices=False)
+        ax2 = vh_q[-1]
+        an2 = float(np.linalg.norm(ax2))
+        if an2 > 1e-12:
+            ax2 /= an2
+            m2 = -mat_b @ ax2
+            c2 = p0 + np.cross(ax2, m2)
+            if np.isfinite(c2).all() and np.isfinite(ax2).all():
+                cands.append((c2, ax2))
+    except np.linalg.LinAlgError:
+        pass
+
+    best: tuple[float, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] | None = None
+    for cen, ax in cands:
+        ax = ax / max(float(np.linalg.norm(ax)), 1e-12)
+        qt = tri_cent - cen
+        zt = qt @ ax
+        rv = qt - np.outer(zt, ax)
+        rt = np.linalg.norm(rv, axis=1)
+        if float(rt.min()) <= max(tol_mm, 1e-3):
+            continue
+        qv = pts - cen
+        zv = qv @ ax
+        rp = np.linalg.norm(qv - np.outer(zv, ax), axis=1)
+        if float(rp.min()) <= max(tol_mm, 1e-3) or float(np.ptp(zv)) <= max(tol_mm, 1e-3):
+            continue
+        r_hat = rv / rt[:, None]
+        n_r = np.sum(tri_nrm * r_hat, axis=1)
+        if np.all(n_r >= 0.22):
+            nr_sign = 1.0
+        elif np.all(n_r <= -0.22):
+            nr_sign = -1.0
+        else:
+            continue
+        t_hat = np.cross(ax, r_hat)
+        n_th = np.abs(np.sum(tri_nrm * t_hat, axis=1))
+        score = float(np.percentile(n_th, 95))
+        if score > 0.25:
+            continue
+        ref = np.array([1.0, 0.0, 0.0]) if abs(ax[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u_ax = np.cross(ax, ref)
+        u_ax /= max(float(np.linalg.norm(u_ax)), 1e-12)
+        v_ax = np.cross(ax, u_ax)
+        if best is None or score < best[0]:
+            best = (score, (cen, ax, u_ax, v_ax, nr_sign))
+    return None if best is None else best[1]
+
+
+def _split_ring_theta_tris(
+    comp_tris: list[tuple[int, int, int]],
+    all_vpos_fn,
+    cen: np.ndarray,
+    u_ax: np.ndarray,
+    v_ax: np.ndarray,
+    *,
+    closed: bool = False,
+) -> list[list[int]]:
+    """Split a ring into two connected angular sectors along mesh edges."""
+    vids, loc = np.unique(np.asarray(comp_tris, dtype=np.int64), return_inverse=True)
+    loc = loc.reshape(-1, 3)
+    pts = np.asarray([all_vpos_fn(int(vid)) for vid in vids], dtype=np.float64)
+    q = pts - cen
+    th = np.arctan2(q @ v_ax, q @ u_ax)
+    if closed:
+        tri_cx = np.cos(th[loc]).mean(axis=1)
+        tri_cy = np.sin(th[loc]).mean(axis=1)
+        tri_side = np.where(np.arctan2(tri_cy, tri_cx) >= 0.0, 0, 1)
+        if np.all(tri_side == 0) or np.all(tri_side == 1):
+            tri_side = np.where(np.sin(th[loc].mean(axis=1)) >= 0.0, 0, 1)
+    else:
+        ts = np.sort(th)
+        gaps = np.diff(np.r_[ts, ts[0] + 2.0 * math.pi])
+        gi = int(np.argmax(gaps))
+        th_gap_mid = float(ts[gi] + 0.5 * gaps[gi])
+        th_u = (th - th_gap_mid) % (2.0 * math.pi)
+        t_tri = th_u[loc].mean(axis=1)
+        med = float(np.median(t_tri))
+        tri_side = np.where(t_tri <= med, 0, 1)
+    owners: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ti, (a, b, c) in enumerate(comp_tris):
+        for u_e, w_e in ((a, b), (b, c), (c, a)):
+            owners[(u_e, w_e) if u_e < w_e else (w_e, u_e)].append(ti)
+    adj_t: list[list[int]] = [[] for _ in range(len(comp_tris))]
+    for ow in owners.values():
+        if len(ow) == 2:
+            adj_t[ow[0]].append(ow[1])
+            adj_t[ow[1]].append(ow[0])
+    sectors: list[list[int]] = []
+    vis = [False] * len(comp_tris)
+    for s in range(len(comp_tris)):
+        if vis[s]:
+            continue
+        side_s = int(tri_side[s])
+        q_bfs = deque([s])
+        vis[s] = True
+        grp: list[int] = []
+        while q_bfs:
+            x = q_bfs.popleft()
+            grp.append(x)
+            for nb in adj_t[x]:
+                if not vis[nb] and int(tri_side[nb]) == side_s:
+                    vis[nb] = True
+                    q_bfs.append(nb)
+        if len(grp) < 24:
+            continue
+        sectors.append(grp)
+    return sectors if len(sectors) >= 2 else []
+
+
+def _eval_cyl_bspline_poles(
+    sp_u,
+    sp_v,
+    u: np.ndarray,
+    v: np.ndarray,
+    poles_3d: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a 3D tensor-product B-spline surface at paired coordinates (u, v)."""
+    bu = sp_u(np.clip(u, 0.0, 1.0))
+    bv = sp_v(np.clip(v, 0.0, 1.0))
+    return np.einsum("ni,ijk,nj->nk", bu, poles_3d, bv)
+
+
+def _ring_fillet_fit(
+    all_vpos_fn,
+    source_verts: np.ndarray | None,
+    comp_tris: list[tuple[int, int, int]],
+    charts_loops: list[list[list[int]]],
+    cen: np.ndarray,
+    ax: np.ndarray,
+    u_ax: np.ndarray,
+    v_ax: np.ndarray,
+    nr_sign: float,
+    tol_mm: float,
+):
+    """Fit a cylindrical r(theta, z) multi-span bicubic B-spline to a folded ring patch.
+
+    Handles smooth rings, variable-radius annular fillets, and helical blends
+    that fold > 75 deg in Cartesian space yet stay radially injective around
+    a revolution axis. Converts r(theta, z) to an exact 3D clamped bicubic
+    Geom_BSplineSurface via Greville interpolation and verifies the resulting
+    3D surface directly on dense boundaries, centroids, normals, Stage-1
+    source vertices, and a deterministic 20% interior holdout CV.
+    """
+    from scipy.interpolate import BSpline
+    from scipy.sparse import csr_matrix, diags, eye, kron, vstack
+    from scipy.sparse.linalg import spsolve
+
+    if not math.isfinite(tol_mm) or tol_mm <= 0.0 or len(comp_tris) < 24:
+        return None
+    int_budget = min(0.55 * tol_mm, 0.011)
+    bnd_budget = min(0.35 * tol_mm, 0.0068)
+
+    tri_arr = np.asarray(comp_tris, dtype=np.int64)
+    vids, local = np.unique(tri_arr, return_inverse=True)
+    local = local.reshape(-1, 3)
+    pts = np.asarray([all_vpos_fn(int(vid)) for vid in vids], dtype=np.float64)
+    if not np.isfinite(pts).all():
+        return None
+
+    bnd_seg_set: set[tuple[int, int]] = set()
+    for loops in charts_loops:
+        for lp in loops:
+            nl = len(lp)
+            for i in range(nl):
+                u_v, w_v = lp[i], lp[(i + 1) % nl]
+                bnd_seg_set.add((u_v, w_v) if u_v < w_v else (w_v, u_v))
+    if not bnd_seg_set:
+        return None
+    bnd_vids_set = {vid for seg_e in bnd_seg_set for vid in seg_e}
+    all_vids = sorted(set(vids.tolist()) | bnd_vids_set)
+    all_pts = np.asarray([all_vpos_fn(int(vid)) for vid in all_vids], dtype=np.float64)
+    if not np.isfinite(all_pts).all():
+        return None
+
+    a, b, c = pts[local].transpose(1, 0, 2)
+    cr = np.cross(b - a, c - a)
+    ln = np.linalg.norm(cr, axis=1)
+    if np.any(ln <= 1e-12):
+        return None
+    n_tri = cr / ln[:, None]
+
+    # Unwrap theta cleanly across the largest angular gap in the patch
+    q_all = all_pts - cen
+    z_all = q_all @ ax
+    r_all = np.hypot(q_all @ u_ax, q_all @ v_ax)
+    th_all = np.arctan2(q_all @ v_ax, q_all @ u_ax)
+    if float(r_all.min()) <= max(tol_mm, 1e-3):
+        return None
+    ts_sort = np.sort(th_all)
+    gaps = np.diff(np.r_[ts_sort, ts_sort[0] + 2.0 * math.pi])
+    gi = int(np.argmax(gaps))
+    th_gap_mid = float(ts_sort[gi] + 0.5 * gaps[gi])
+    th_u_all = (th_all - th_gap_mid) % (2.0 * math.pi)
+    th_span = float(np.ptp(th_u_all))
+    z_span = float(np.ptp(z_all))
+    if th_span < math.radians(15.0) or z_span < max(tol_mm, 1e-3):
+        return None
+
+    # Verify no triangle wraps across the angular branch cut
+    q_v = pts - cen
+    th_u_v = (np.arctan2(q_v @ v_ax, q_v @ u_ax) - th_gap_mid) % (2.0 * math.pi)
+    if float(np.max(np.ptp(th_u_v[local], axis=1))) > math.pi:
+        return None
+
+    # Verify radial injectivity across all triangles
+    tc = (a + b + c) / 3.0
+    qt = tc - cen
+    rv = qt - np.outer(qt @ ax, ax)
+    rt = np.linalg.norm(rv, axis=1)
+    if float(rt.min()) <= max(tol_mm, 1e-3):
+        return None
+    n_r = np.sum(n_tri * (rv / rt[:, None]), axis=1)
+    if not (np.all(n_r >= 0.22) or np.all(n_r <= -0.22)):
+        return None
+    sign_val = 1.0 if float(n_r.mean()) > 0.0 else -1.0
+    if sign_val * nr_sign < 0.0:
+        nr_sign = sign_val
+
+    pad_t = 0.03 * th_span
+    pad_z = 0.03 * z_span
+    th0 = float(th_u_all.min()) - pad_t
+    th_len = th_span + 2.0 * pad_t
+    z0 = float(z_all.min()) - pad_z
+    z_len = z_span + 2.0 * pad_z
+
+    def _to_uvz(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        qq = arr - cen
+        zz = qq @ ax
+        xx = qq @ u_ax
+        yy = qq @ v_ax
+        rr = np.hypot(xx, yy)
+        tt = (np.arctan2(yy, xx) - th_gap_mid) % (2.0 * math.pi)
+        u_raw = (tt - th0) / th_len
+        # Flip u for inward-facing rings so dS/du x dS/dv matches tri normals
+        u_out = u_raw if nr_sign > 0.0 else (1.0 - u_raw)
+        v_out = (zz - z0) / z_len
+        return u_out, v_out, rr
+
+    def _u_to_theta(u_val: np.ndarray) -> np.ndarray:
+        u_raw = u_val if nr_sign > 0.0 else (1.0 - u_val)
+        return th_gap_mid + th0 + u_raw * th_len
+
+    # Arc-length adaptive sampling along boundary and cut segments
+    r_med = float(np.median(r_all))
+    arc_th = r_med * th_len
+    b_step = max(min(arc_th, z_len) * 0.025, tol_mm)
+    bnd_segs = sorted(bnd_seg_set)
+    p0b = np.asarray([all_vpos_fn(u_v) for u_v, _ in bnd_segs], dtype=np.float64)
+    p1b = np.asarray([all_vpos_fn(w_v) for _, w_v in bnd_segs], dtype=np.float64)
+    elens = np.linalg.norm(p1b - p0b, axis=1)
+    b_fit_list: list[np.ndarray] = []
+    b_chk_list: list[np.ndarray] = []
+    for p0, p1, el in zip(p0b, p1b, elens):
+        nf = max(1, min(32, int(math.ceil(float(el) / b_step))))
+        if nf > 1:
+            t_f = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+            b_fit_list.append(p0[None] * (1.0 - t_f)[:, None] + p1[None] * t_f[:, None])
+        else:
+            b_fit_list.append((0.5 * (p0 + p1))[None])
+        nc = max(8, min(64, nf * 2))
+        t_c = np.linspace(0.0, 1.0, nc + 1)[1:-1]
+        b_chk_list.append(p0[None] * (1.0 - t_c)[:, None] + p1[None] * t_c[:, None])
+    b_fit_pts = np.vstack(b_fit_list)
+    b_chk_pts = np.vstack(b_chk_list)
+
+    int_extra_list: list[np.ndarray] = [tc]
+    for p0, p1 in ((a, b), (b, c), (c, a)):
+        int_extra_list.append(0.5 * (p0 + p1))
+        el = np.linalg.norm(p1 - p0, axis=1)
+        for li in np.where(el > 4.0 * b_step)[0]:
+            nf = min(16, int(math.ceil(float(el[li]) / (2.0 * b_step))))
+            tf = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+            int_extra_list.append(p0[li][None] * (1.0 - tf)[:, None] + p1[li][None] * tf[:, None])
+    int_extra_pts = np.vstack(int_extra_list)
+
+    is_bv = np.asarray([int(vid) in bnd_vids_set for vid in all_vids], dtype=bool)
+    u_v, v_v, r_v = _to_uvz(all_pts)
+    bfu, bfv, bfr = _to_uvz(b_fit_pts)
+    bcu, bcv, _ = _to_uvz(b_chk_pts)
+    eu, ev, er = _to_uvz(int_extra_pts)
+    tu, tv, _ = _to_uvz(tc)
+
+    all_u = np.concatenate((u_v, bfu, eu))
+    all_v = np.concatenate((v_v, bfv, ev))
+    all_r = np.concatenate((r_v, bfr, er))
+    fit_pts_3d = np.vstack((all_pts, b_fit_pts, int_extra_pts))
+    if (np.min(all_u) < 0.0 or np.max(all_u) > 1.0
+            or np.min(all_v) < 0.0 or np.max(all_v) > 1.0):
+        return None
+    weights = np.concatenate((
+        np.where(is_bv, 8.0, 2.0),
+        np.full(len(bfu), 8.0, dtype=np.float64),
+        np.full(len(eu), 1.0, dtype=np.float64),
+    ))
+    is_bnd = np.zeros(len(all_u), dtype=bool)
+    is_bnd[:len(u_v)] = is_bv
+    is_bnd[len(u_v):len(u_v) + len(bfu)] = True
+    r_ptp = float(np.ptp(r_v))
+    r_cap = 10.0 * max(r_ptp, tol_mm) + 10.0 * tol_mm
+
+    src_data = None
+    if source_verts is not None:
+        n_src = len(source_verts)
+        src_mask = vids < n_src
+        if np.any(src_mask):
+            src_pts = source_verts[vids[src_mask]]
+            if np.isfinite(src_pts).all():
+                su_s, sv_s, _ = _to_uvz(src_pts)
+                if (np.min(su_s) >= 0.0 and np.max(su_s) <= 1.0
+                        and np.min(sv_s) >= 0.0 and np.max(sv_s) <= 1.0):
+                    src_data = (su_s, sv_s, src_pts)
+
+    # Ensure cubic B-spline representation of circular arc stays far below bnd_budget
+    trig_target = max(min(0.0005, 0.025 * tol_mm), 1e-6)
+    nu_min = max(6, min(64, int(math.ceil(th_len * (r_med / (384.0 * trig_target)) ** 0.25))))
+    candidates: list[tuple[int, int]] = []
+    for nu_b, nv_b in ((16, 8), (20, 10), (24, 8), (24, 12), (32, 12), (32, 16), (40, 16), (48, 16), (56, 20)):
+        cand = (min(64, max(nu_min, nu_b)), nv_b)
+        if cand not in candidates:
+            candidates.append(cand)
+
+    int_vert_idx = np.where(~is_bv)[0]
+    for nu, nv in candidates:
+        sites_u = np.linspace(0.0, 1.0, nu + 1)[1:-1]
+        sites_v = np.linspace(0.0, 1.0, nv + 1)[1:-1]
+        ku = np.r_[[0.0] * 4, sites_u, [1.0] * 4]
+        kv = np.r_[[0.0] * 4, sites_v, [1.0] * 4]
+        su, sv = len(ku) - 4, len(kv) - 4
+        if su * sv > 2200 or len(all_vids) < max(24, (su * sv) // 2):
+            continue
+        sp_u = BSpline(ku, np.eye(su), 3)
+        sp_v = BSpline(kv, np.eye(sv), 3)
+        sx = min(arc_th, z_len) / max(arc_th, 1e-9)
+        sy = min(arc_th, z_len) / max(z_len, 1e-9)
+        d1u = csr_matrix(sp_u.derivative(1).c[:su - 1] * sx)
+        d2u = csr_matrix(sp_u.derivative(2).c[:su - 2] * (sx * sx))
+        d1v = csr_matrix(sp_v.derivative(1).c[:sv - 1] * sy)
+        d2v = csr_matrix(sp_v.derivative(2).c[:sv - 2] * (sy * sy))
+        bend = vstack([kron(d2u, eye(sv)), kron(eye(su), d2v), math.sqrt(2.0) * kron(d1u, d1v)]).tocsr()
+        btb = bend.T @ bend
+        design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
+        w_mat = diags(weights)
+        dtwd = design.T @ w_mat @ design
+        dtwr = design.T @ (w_mat @ all_r)
+
+        gu = np.convolve(ku[1:-1], np.ones(3) / 3.0, mode="valid")
+        gv = np.convolve(kv[1:-1], np.ones(3) / 3.0, mode="valid")
+        bu_g = sp_u(gu)
+        bv_g = sp_v(gv)
+        th_g = _u_to_theta(gu)
+        z_g = z0 + gv * z_len
+        cos_g = np.cos(th_g)
+        sin_g = np.sin(th_g)
+        rad_g = cos_g[:, None] * u_ax[None, :] + sin_g[:, None] * v_ax[None, :]
+
+        for lam in (1e-6, 1e-7, 1e-8):
+            try:
+                coeffs = spsolve((dtwd + lam * btb).tocsc(), dtwr)
+            except Exception:
+                continue
+            if not np.isfinite(coeffs).all() or float(np.ptp(coeffs)) > r_cap:
+                continue
+            r_err = np.abs(design @ coeffs - all_r)
+            if float(r_err[~is_bnd].max()) > int_budget * 1.5 and float(r_err[is_bnd].max()) > bnd_budget * 1.5:
+                continue
+            coef_2d = coeffs.reshape(su, sv)
+            r_grid = bu_g @ coef_2d @ bv_g.T
+            if float(np.min(r_grid)) <= max(tol_mm, 1e-3) or float(np.ptp(r_grid)) > r_cap:
+                continue
+            p_grid = cen[None, None, :] + r_grid[:, :, None] * rad_g[:, None, :] + z_g[None, :, None] * ax[None, None, :]
+            try:
+                tmp_p = np.linalg.solve(bu_g, p_grid.reshape(su, sv * 3)).reshape(su, sv, 3)
+                poles_3d = np.linalg.solve(bv_g, np.transpose(tmp_p, (1, 0, 2)).reshape(sv, su * 3)).reshape(sv, su, 3)
+                poles_3d = np.transpose(poles_3d, (1, 0, 2))
+            except np.linalg.LinAlgError:
+                continue
+            if not np.isfinite(poles_3d).all():
+                continue
+
+            # Verify the actual 3D Geom_BSplineSurface directly (not just scalar r)
+            fit_pred = _eval_cyl_bspline_poles(sp_u, sp_v, all_u, all_v, poles_3d)
+            d3 = np.linalg.norm(fit_pred - fit_pts_3d, axis=1)
+            max_i = float(d3[~is_bnd].max()) if np.any(~is_bnd) else 0.0
+            max_b = float(d3[is_bnd].max()) if np.any(is_bnd) else 0.0
+            if max_i > int_budget or max_b > bnd_budget:
+                continue
+
+            bc_pred = _eval_cyl_bspline_poles(sp_u, sp_v, bcu, bcv, poles_3d)
+            if float(np.linalg.norm(bc_pred - b_chk_pts, axis=1).max()) > bnd_budget:
+                continue
+
+            if src_data is not None:
+                s_pred = _eval_cyl_bspline_poles(sp_u, sp_v, src_data[0], src_data[1], poles_3d)
+                if float(np.linalg.norm(s_pred - src_data[2], axis=1).max()) > max(int_budget, 0.70 * tol_mm):
+                    continue
+
+            pu = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(tu), poles_3d, sp_v(tv))
+            pv = np.einsum("ni,ijk,nj->nk", sp_u(tu), poles_3d, sp_v.derivative(1)(tv))
+            n_s = np.cross(pu, pv)
+            n_sl = np.linalg.norm(n_s, axis=1)
+            if np.any(n_sl <= 1e-12):
+                continue
+            n_s /= n_sl[:, None]
+            ang = np.degrees(np.arccos(np.clip(np.sum(n_s * n_tri, axis=1), -1.0, 1.0)))
+            if float(ang.max()) > 8.0 or float(np.percentile(ang, 99)) > 5.0 or float(np.median(ang)) > 2.5:
+                continue
+
+            # Reject continuous internal sharp ridges (e.g. an unsplit 20-25 deg cone-cylinder
+            # seam that a dense C2 spline could otherwise bevel inside tolerance).
+            edge_owners: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for ti_r, (ta, tb, tc_i) in enumerate(comp_tris):
+                for eu_i, ew_i in ((ta, tb), (tb, tc_i), (tc_i, ta)):
+                    edge_owners[(eu_i, ew_i) if eu_i < ew_i else (ew_i, eu_i)].append(ti_r)
+            vid_to_loc = {int(vid_r): li_r for li_r, vid_r in enumerate(vids.tolist())}
+            r_keys: list[tuple[int, int]] = []
+            r_mids: list[np.ndarray] = []
+            r_n0: list[np.ndarray] = []
+            r_n1: list[np.ndarray] = []
+            for ek_r, ow_r in edge_owners.items():
+                if len(ow_r) == 2 and ek_r[0] in vid_to_loc and ek_r[1] in vid_to_loc:
+                    r_keys.append(ek_r)
+                    r_mids.append(0.5 * (pts[vid_to_loc[ek_r[0]]] + pts[vid_to_loc[ek_r[1]]]))
+                    r_n0.append(n_tri[ow_r[0]])
+                    r_n1.append(n_tri[ow_r[1]])
+            if r_mids:
+                mu_r, mv_r, _ = _to_uvz(np.asarray(r_mids, dtype=np.float64))
+                pu_r = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(mu_r), poles_3d, sp_v(mv_r))
+                pv_r = np.einsum("ni,ijk,nj->nk", sp_u(mu_r), poles_3d, sp_v.derivative(1)(mv_r))
+                ns_r = np.cross(pu_r, pv_r)
+                ns_rl = np.linalg.norm(ns_r, axis=1)
+                if np.any(ns_rl <= 1e-12):
+                    continue
+                ns_r /= ns_rl[:, None]
+                am_r = np.maximum(
+                    np.degrees(np.arccos(np.clip(np.sum(ns_r * np.asarray(r_n0), axis=1), -1.0, 1.0))),
+                    np.degrees(np.arccos(np.clip(np.sum(ns_r * np.asarray(r_n1), axis=1), -1.0, 1.0))),
+                )
+                hot_adj: dict[int, list[int]] = defaultdict(list)
+                for hi_r in np.where(am_r > 10.0)[0]:
+                    hu_r, hw_r = r_keys[int(hi_r)]
+                    hot_adj[hu_r].append(hw_r)
+                    hot_adj[hw_r].append(hu_r)
+                if hot_adj:
+                    vis_r: set[int] = set()
+                    is_ridge = False
+                    for hs_r in hot_adj:
+                        if hs_r in vis_r:
+                            continue
+                        q_r = deque([hs_r])
+                        vis_r.add(hs_r)
+                        cnt_r = 0
+                        while q_r:
+                            hx_r = q_r.popleft()
+                            cnt_r += 1
+                            if cnt_r >= 8:
+                                is_ridge = True
+                                break
+                            for hn_r in hot_adj[hx_r]:
+                                if hn_r not in vis_r:
+                                    vis_r.add(hn_r)
+                                    q_r.append(hn_r)
+                        if is_ridge:
+                            break
+                    if is_ridge:
+                        continue
+
+            if len(int_vert_idx) >= 5:
+                ho_mask = np.zeros(len(all_u), dtype=bool)
+                ho_mask[int_vert_idx[::5]] = True
+                w_tr = diags(np.where(ho_mask, 0.0, weights))
+                try:
+                    coef_ho = spsolve((design.T @ w_tr @ design + lam * btb).tocsc(), design.T @ (w_tr @ all_r))
+                except Exception:
+                    continue
+                if not np.isfinite(coef_ho).all():
+                    continue
+                if float(np.abs(design[ho_mask] @ coef_ho - all_r[ho_mask]).max()) > int_budget:
+                    continue
+
+            return poles_3d, (sites_u, sites_v), _to_uvz, (tc[0], n_tri[0])
+    return None
+
+
+def _build_3d_bspline_surface(poles_3d: np.ndarray, grid: tuple[np.ndarray, np.ndarray], deg: int = 3) -> Geom_BSplineSurface:
+    """Build a clamped tensor-product Geom_BSplineSurface from explicit 3D poles."""
+    _, ku, mu = _clamped_axis(grid[0])
+    _, kv, mv = _clamped_axis(grid[1])
+    su, sv, _ = poles_3d.shape
+    poles = TColgp_Array2OfPnt(1, su, 1, sv)
+    for i in range(su):
+        for j in range(sv):
+            pt = poles_3d[i, j]
+            poles.SetValue(i + 1, j + 1, gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+    return Geom_BSplineSurface(poles, ku, kv, mu, mv, deg, deg)
+
+
+def _make_cubic_pcurve(crv_ad, t0: float, t1: float, _to_uvz) -> Geom2d_BSplineCurve:
+    """Build an exact-endpoint clamped cubic 2D pcurve for a curved surface chart."""
+    ts4 = np.linspace(t0, t1, 4)
+    pts4 = np.asarray([crv_ad.Value(float(t)).Coord() for t in ts4], dtype=np.float64)
+    u4, v4, _ = _to_uvz(pts4)
+    uv4 = np.column_stack((u4, v4))
+    # Solve clamped cubic Bernstein interpolation at s = (0, 1/3, 2/3, 1)
+    bmat = _bernstein_1d(np.array([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]), 3)
+    cp = np.linalg.solve(bmat, uv4)
+    poles2d = TColgp_Array1OfPnt2d(1, 4)
+    for i in range(4):
+        poles2d.SetValue(i + 1, gp_Pnt2d(float(cp[i, 0]), float(cp[i, 1])))
+    k2d = TColStd_Array1OfReal(1, 2)
+    k2d.SetValue(1, t0)
+    k2d.SetValue(2, t1)
+    m2d = TColStd_Array1OfInteger(1, 2)
+    m2d.SetValue(1, 4)
+    m2d.SetValue(2, 4)
+    return Geom2d_BSplineCurve(poles2d, k2d, m2d, 3)
+
+
 def _build_bspline_height_surface(
     origin: np.ndarray,
     frame: np.ndarray,
@@ -1319,42 +1882,91 @@ def _smooth_boundaries(ctx, first_patch, areas=None):
         if BRepAdaptor_Curve(chord).GetType() == GeomAbs_Line:
             groups[tuple(pair)].append(key)
 
+    # Optional homogeneous smooth protected crease chains (e.g. sharp BSpline-Cylinder
+    # rims whose polyline vertices trace a smooth C2 3D curve between corners/junctions).
+    corner_split = os.getenv("WAVE6_BSPLINE_CORNER_SPLIT_CURVES", "1") != "0"
+    prot_groups = defaultdict(list)
+    unprot_verts = set()
+    if corner_split:
+        for key, chord in ctx.chord_cache.items():
+            pair = owners.get(edge_ids.FindIndex(chord))
+            if (not pair or len(pair) != 2 or pair[0] == pair[1]
+                    or not first_patch <= pair[0] < offset):
+                continue
+            if key not in protected:
+                unprot_verts.update(key)
+                continue
+            if (key not in ctx.absorbed_edges
+                    and BRepAdaptor_Curve(chord).GetType() == GeomAbs_Line):
+                prot_groups[tuple(pair)].append(key)
+
+    all_point_keys = list(groups.values()) + list(prot_groups.values())
     points = {v: np.array(BRep_Tool.Pnt_s(ctx.v_cache[v]).Coord())
-              for keys in groups.values() for key in keys for v in key}
+              for keys in all_point_keys for key in keys for v in key}
     inserted = {v for ids in ctx.curved_subdiv_chains.values() for v in ids[1:-1]}
     edits = []
+    prot_edit_flags = []
     rejected = 0
+    allowed_types = (
+        GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Plane, GeomAbs_Sphere,
+        GeomAbs_Torus, GeomAbs_BSplineSurface,
+    )
     for pair, keys in groups.items():
-        if BRepAdaptor_Surface(faces[pair[1]]).GetType() not in (
-            GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Plane, GeomAbs_Sphere,
-            GeomAbs_Torus, GeomAbs_BSplineSurface,
-        ):
+        if BRepAdaptor_Surface(faces[pair[1]]).GetType() not in allowed_types:
             continue
         for run in _smooth_runs(keys, points, blocked):
             anchors = [i for i, v in enumerate(run) if i in (0, len(run) - 1) or v not in inserted]
             try:
                 chain, edge = _boundary_edge(ctx, [faces[i] for i in pair], run, anchors)
                 edits.append((pair, chain, edge))
+                prot_edit_flags.append(False)
             except Exception:
                 rejected += 1
+
+    if prot_groups:
+        prot_blocked = (ctx.seam_vertices | ctx.tight_ret_corners | ctx.locked_exact_v | unprot_verts)
+        prot_blocked.update(v for v, shape in ctx.v_cache.items() if degree[vertex_ids.FindIndex(shape)] != 2)
+        for i, tri in enumerate(ctx.ret_work_faces):
+            if i not in ctx.consumed_ret_tris:
+                prot_blocked.update(tri)
+        for i in ctx.split_ret_tris:
+            prot_blocked.update(ctx.faces[i])
+        for pair, keys in prot_groups.items():
+            if BRepAdaptor_Surface(faces[pair[1]]).GetType() not in allowed_types:
+                continue
+            for run in _smooth_runs(keys, points, prot_blocked):
+                anchors = [i for i, v in enumerate(run) if i in (0, len(run) - 1) or v not in inserted]
+                try:
+                    chain, edge = _boundary_edge(ctx, [faces[i] for i in pair], run, anchors)
+                    edits.append((pair, chain, edge))
+                    prot_edit_flags.append(True)
+                except Exception:
+                    rejected += 1
 
     # A cylinder may own many runs. Check the final trims together first,
     # bisecting failed transactions until the offending chain is isolated.
     # Compare to the initial areas even on retries to bound cumulative drift.
     areas = {} if areas is None else areas
-    pending = [edits] if edits else []
+    tagged = list(zip(edits, prot_edit_flags))
+    pending = [tagged] if tagged else []
     applied = 0
+    prot_applied = 0
     while pending:
         batch = pending.pop()
         try:
-            _commit_trims(ctx, faces, batch, areas)
+            _commit_trims(ctx, faces, [e for e, _ in batch], areas)
             applied += len(batch)
+            prot_applied += sum(1 for _, is_p in batch if is_p)
         except Exception:
             if len(batch) == 1:
                 rejected += 1
             else:
                 mid = len(batch) // 2
                 pending.extend((batch[mid:], batch[:mid]))
+    if corner_split and prot_applied:
+        ctx.compaction["bspline_prot_curves"] = (
+            int(ctx.compaction.get("bspline_prot_curves", 0)) + prot_applied
+        )
     return applied, rejected
 
 
@@ -1384,6 +1996,8 @@ class FreeformBSplinePass:
         smooth = os.getenv("WAVE6_BSPLINE_SMOOTH_BOUNDARIES", "1") != "0"
         saddle = os.getenv("WAVE6_BSPLINE_SADDLE_FIT", "1") != "0"
         fillet_patch = os.getenv("WAVE6_BSPLINE_FILLET_PATCH", "1") != "0"
+        ring_fillet = os.getenv("WAVE6_BSPLINE_RING_FILLET", "1") != "0"
+        ring_faces = 0
         pinched = []
         get_vertex = ctx.helpers["get_vertex"]
         get_chord_edge = ctx.helpers["get_chord_edge"]
@@ -1587,6 +2201,120 @@ class FreeformBSplinePass:
                 grid=grid, allow_shapefix=True,
             )
 
+        def _try_ring_fillet_multiknot(comp_ids: list[int]) -> bool:
+            nonlocal ring_faces
+            if not ring_fillet or len(comp_ids) < 24 or len(comp_ids) > 20000:
+                return False
+            comp_tris = [pool[pi][2] for pi in comp_ids]
+            for i in comp_ids:
+                a, b, c = pool[i][2]
+                for u_e, w_e in ((a, b), (b, c), (c, a)):
+                    ek = (u_e, w_e) if u_e < w_e else (w_e, u_e)
+                    if len(edge_to_pool[ek]) > 2 or ek in ctx.absorbed_edges:
+                        return False
+            uniq_vids = sorted({v for tri in comp_tris for v in tri})
+            v_pts = np.asarray([_vpos(v) for v in uniq_vids], dtype=np.float64)
+            cyl = _estimate_cyl_axis(
+                v_pts, tri_cent[comp_ids], tri_nrm[comp_ids], tri_area[comp_ids], tol_mm
+            )
+            if cyl is None:
+                return False
+            cen, ax, u_ax, v_ax, nr_sign = cyl
+            source = ctx.seg.vertices if ctx.seg is not None else ctx.verts_snap_arr
+
+            def _check_internal_plain(tris_sub: list[tuple[int, int, int]]) -> bool:
+                dir_e: set[tuple[int, int]] = set()
+                for a, b, c in tris_sub:
+                    for u_e, w_e in ((a, b), (b, c), (c, a)):
+                        if (w_e, u_e) in dir_e:
+                            dir_e.remove((w_e, u_e))
+                        else:
+                            dir_e.add((u_e, w_e))
+                for a, b, c in tris_sub:
+                    for u_e, w_e in ((a, b), (b, c), (c, a)):
+                        if (u_e, w_e) in dir_e:
+                            continue
+                        ek = (u_e, w_e) if u_e < w_e else (w_e, u_e)
+                        if (ek in ctx.curved_subdiv_chains or ek in ctx.analytic_boundary_edges
+                                or ek in ctx.prot_set):
+                            return False
+                return True
+
+            def _fit_one_sector(sec_ids: list[int]) -> bool:
+                nonlocal ring_faces
+                sec_tris = [pool[pi][2] for pi in sec_ids]
+                raw_lps = _extract_directed_loops(sec_tris)
+                if not raw_lps:
+                    if not _check_internal_plain(sec_tris):
+                        return False
+                    raw_charts = _saddle_charts(sec_tris)
+                    if not raw_charts:
+                        return False
+                    charts_spec: list[tuple[list[int], list[list[int]]]] = []
+                    for idx_list, lps_c in raw_charts:
+                        if len(idx_list) < 2:
+                            return False
+                        exp_lps = [_expand_loop_with_subdiv(lp, ctx.curved_subdiv_chains) for lp in lps_c]
+                        if any(len(lp) < 3 or len(set(lp)) < len(lp) for lp in exp_lps):
+                            return False
+                        charts_spec.append(([sec_ids[j] for j in idx_list], exp_lps))
+                else:
+                    exp_lps = [_expand_loop_with_subdiv(lp, ctx.curved_subdiv_chains) for lp in raw_lps]
+                    if any(len(lp) < 3 or len(set(lp)) < len(lp) for lp in exp_lps):
+                        return False
+                    charts_spec = [(sec_ids, exp_lps)]
+                try:
+                    fit_res = _ring_fillet_fit(
+                        _vpos, source, sec_tris, [lps for _, lps in charts_spec],
+                        cen, ax, u_ax, v_ax, nr_sign, tol_mm,
+                    )
+                except Exception:
+                    return False
+                if fit_res is None:
+                    return False
+                poles_3d, grid, uvz, orient_ref = fit_res
+                patches = [(grp, lps, float(tri_area[grp].sum())) for grp, lps in charts_spec]
+                prev = applied_faces
+                ok = _emit_charts(
+                    sec_ids, patches, (None, None, None, poles_3d, uvz),
+                    grid=grid, allow_shapefix=True,
+                    surf_factory=lambda p3=poles_3d, g=grid: _build_3d_bspline_surface(p3, g, 3),
+                    pcurve_fn=lambda crv, t0, t1, f_uv=uvz: _make_cubic_pcurve(crv, t0, t1, f_uv),
+                    orient_ref=orient_ref,
+                )
+                if ok:
+                    ring_faces += applied_faces - prev
+                return ok
+
+            def _fit_sector_recursive(sec_ids: list[int], depth: int) -> bool:
+                if _fit_one_sector(sec_ids):
+                    return True
+                if depth >= 2 or len(sec_ids) < 60:
+                    return False
+                sec_tris = [pool[pi][2] for pi in sec_ids]
+                if not _check_internal_plain(sec_tris):
+                    return False
+                sec_vids = sorted({v for tri in sec_tris for v in tri})
+                sec_pts = np.asarray([_vpos(v) for v in sec_vids], dtype=np.float64)
+                q_v = sec_pts - cen
+                th_v = np.sort(np.arctan2(q_v @ v_ax, q_v @ u_ax))
+                max_gap = float(np.diff(np.r_[th_v, th_v[0] + 2.0 * math.pi]).max())
+                th_span = 2.0 * math.pi - max_gap
+                is_closed = max_gap < math.radians(15.0)
+                if not is_closed and th_span < math.radians(70.0):
+                    return False
+                sec_local = _split_ring_theta_tris(sec_tris, _vpos, cen, u_ax, v_ax, closed=is_closed)
+                if len(sec_local) < 2:
+                    return False
+                ok_any = False
+                for sl in sec_local:
+                    sub_ids = [sec_ids[j] for j in sl]
+                    if len(sub_ids) >= 24 and _fit_sector_recursive(sub_ids, depth + 1):
+                        ok_any = True
+                return ok_any
+
+            return _fit_sector_recursive(comp_ids, 0)
+
         def _try_fit_component(comp_ids: list[int], split_depth: int = 0) -> bool:
             if len(comp_ids) < 4:
                 return False
@@ -1600,7 +2328,9 @@ class FreeformBSplinePass:
             v_pts = np.asarray([_vpos(v) for v in uniq_vids], dtype=np.float64)
             z_acc = np.sum(tri_nrm[comp_ids] * tri_area[comp_ids, None], axis=0)
             z_len = float(np.linalg.norm(z_acc))
-            if z_len <= 1e-12:
+            if z_len <= 1e-12 or z_len < 0.05 * comp_area:
+                if ring_fillet and split_depth == 0 and len(comp_ids) >= 24:
+                    return _try_ring_fillet_multiknot(comp_ids)
                 return False
             z_hat = z_acc / z_len
             p_mean = v_pts.mean(axis=0)
@@ -1611,6 +2341,9 @@ class FreeformBSplinePass:
             # Check heightfield injectivity (normals must not fold back > ~75 deg)
             min_n_dot = float(np.min(tri_nrm[comp_ids] @ z_hat))
             if min_n_dot < 0.22:
+                if ring_fillet and split_depth == 0 and len(comp_ids) >= 24:
+                    if _try_ring_fillet_multiknot(comp_ids):
+                        return True
                 if split_depth < 2 and len(comp_ids) >= 12:
                     halves = _split_comp_pca(comp_ids)
                     ok_any = False
@@ -1758,6 +2491,9 @@ class FreeformBSplinePass:
                 if fillet_patch and split_depth == 0 and len(comp_ids) >= 24:
                     if _try_fillet_multiknot(comp_ids, z_hat, is_pinched=False):
                         return True
+                if ring_fillet and split_depth == 0 and len(comp_ids) >= 24:
+                    if _try_ring_fillet_multiknot(comp_ids):
+                        return True
                 if split_depth < 2 and len(comp_ids) >= 12:
                     halves = _split_comp_pca(comp_ids)
                     ok_any = False
@@ -1784,6 +2520,7 @@ class FreeformBSplinePass:
         def _emit(
             comp_ids, comp_area, surf, _to_uvz, z_hat, outer_lp, hole_lps,
             undo=None, overrides=None, allow_shapefix=False,
+            pcurve_fn=None, orient_ref=None,
         ):
             nonlocal applied_faces, consumed_total, rolled_back
 
@@ -1847,8 +2584,11 @@ class FreeformBSplinePass:
                         m2d = TColStd_Array1OfInteger(1, 2)
                         m2d.SetValue(1, 2)
                         m2d.SetValue(2, 2)
-                        pc2d = (_ellipse_pcurve(crv_ad, _to_uvz, bnd_budget) if ellipse else
-                                Geom2d_BSplineCurve(poles2d, k2d, m2d, 1))
+                        pc2d = (
+                            _ellipse_pcurve(crv_ad, _to_uvz, bnd_budget) if ellipse
+                            else pcurve_fn(crv_ad, t0, t1) if pcurve_fn is not None
+                            else Geom2d_BSplineCurve(poles2d, k2d, m2d, 1)
+                        )
 
                         # Measure exact 3D gap between 3D edge curve(t) and S(pc2d(t)) along 9 samples
                         ts_chk = np.linspace(t0, t1, 9)
@@ -1901,16 +2641,24 @@ class FreeformBSplinePass:
                 face = fm.Face()
 
                 # Verify surface orientation matches area-weighted triangle normal z_hat
+                # (or exact local reference normal at a surface point for folded rings).
                 p_mid = gp_Pnt()
                 du_v = gp_Vec()
                 dv_v = gp_Vec()
-                surf.D1(0.5, 0.5, p_mid, du_v, dv_v)
+                if orient_ref is not None:
+                    ref_pt, ref_nrm = orient_ref
+                    ru_a, rv_a, _ = _to_uvz(ref_pt[None, :])
+                    surf.D1(float(np.clip(ru_a[0], 0.0, 1.0)), float(np.clip(rv_a[0], 0.0, 1.0)), p_mid, du_v, dv_v)
+                    cmp_nrm = ref_nrm
+                else:
+                    surf.D1(0.5, 0.5, p_mid, du_v, dv_v)
+                    cmp_nrm = z_hat
                 sn = du_v.Crossed(dv_v)
                 if sn.Magnitude() > 1e-12:
                     s_dir = np.array([sn.X(), sn.Y(), sn.Z()], dtype=np.float64) / sn.Magnitude()
                     if face.Orientation().name == "TopAbs_REVERSED":
                         s_dir = -s_dir
-                    if float(s_dir @ z_hat) < 0.0:
+                    if float(s_dir @ cmp_nrm) < 0.0:
                         face = TopoDS.Face_s(face.Reversed())
 
                 if not BRepCheck_Analyzer(face).IsValid():
@@ -2024,7 +2772,10 @@ class FreeformBSplinePass:
                 patches.append((group, loops, float(tri_area[group].sum())))
             _emit_charts(ids, patches, model)
 
-        def _emit_charts(ids, charts, model, overrides=None, grid=None, allow_shapefix=False):
+        def _emit_charts(
+            ids, charts, model, overrides=None, grid=None, allow_shapefix=False,
+            surf_factory=None, pcurve_fn=None, orient_ref=None,
+        ):
             nonlocal applied_faces, consumed_total, rolled_back
             origin, frame, lengths, poles, uvz = model
             start = len(ctx.retained_faces)
@@ -2048,10 +2799,16 @@ class FreeformBSplinePass:
                         raise ValueError("saddle_trim_orientation")
                     # Distinct OCCT supports avoid aliasing the two pcurves
                     # on a shared cut. Identical poles guarantee C1 continuity.
-                    surf = _build_bspline_height_surface(origin, frame, lengths, poles, 3, grid=grid)
+                    if surf_factory is not None:
+                        surf = surf_factory()
+                        z_orient = orient_ref[1] if orient_ref is not None else np.array([0.0, 0.0, 1.0])
+                    else:
+                        surf = _build_bspline_height_surface(origin, frame, lengths, poles, 3, grid=grid)
+                        z_orient = frame[2]
                     if not _emit(
-                        group, area, surf, uvz, frame[2], outer[0], holes,
+                        group, area, surf, uvz, z_orient, outer[0], holes,
                         undo, overrides, allow_shapefix=allow_shapefix,
+                        pcurve_fn=pcurve_fn, orient_ref=orient_ref,
                     ):
                         raise ValueError("saddle_trim_failed")
             except Exception:
@@ -2142,7 +2899,12 @@ class FreeformBSplinePass:
         _consume()
         if len(ctx.retained_faces) > first_ordinary and smooth:
             count, rejected = _smooth_boundaries(ctx, first_ordinary, fitted_areas)
+            prot_n = int(ctx.compaction.get("bspline_prot_curves", 0))
             smoothing = f"curves={count}, rejected={rejected}, "
+            if prot_n:
+                smoothing += f"prot_curves={prot_n}, "
+        if ring_faces:
+            smoothing += f"ring_faces={ring_faces}, "
         if absorbed:
             smoothing += f"absorbed_planes={len(absorbed) - n_cyl}, "
             if n_cyl:

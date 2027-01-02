@@ -7537,12 +7537,34 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         dm = float(surf.Value(float(uv_mid[0]), float(uv_mid[1])).Distance(gp_Pnt(*p_mid_3d)))
         v_gap_max = max(d0, d1)
         nodes = [uva, uvb]
+        # Only preserve _strip_pcurve for explicitly approved grazing strips OR, when
+        # WAVE6_PEEL_PINCH_W22=1, recover polar-UV linearization blow-ups on curved
+        # cones/cylinders/spheres/tori whose TRUE 3D chord-to-surface sag stays within chord_cap.
+        surf_sag_chk = max(
+            v_gap_max,
+            abs(float(signed_distance(unit.kind, unit.params, p_mid_3d))) if unit.kind != "plane" else 0.0,
+        )
         if not preserve_network and is_ret_border and key in strip_limits:
             fit = _strip_pcurve(unit, pa, pb, uva, uvb, strip_limits[key])
             if fit is None:
                 raise ValueError("Invalid shortened chord")
             nodes, dm = fit
             _strip_pcurve_refined[key] = len(nodes) > 2
+        elif (
+            not preserve_network
+            and cfg.enforce_smlib_vise
+            and unit.kind in ("cone", "cylinder", "sphere", "torus")
+            and os.getenv("WAVE6_PEEL_PINCH_W22", "1") != "0"
+        ):
+            w22_cap = (
+                min(effective_edge_tol_cap, strip_limits.get(key, 6.5e-4))
+                if is_ret_border
+                else min(effective_edge_tol_cap, 2.0e-3)
+            )
+            if dm > w22_cap and surf_sag_chk <= w22_cap and v_gap_max <= vertex_gap_cap:
+                fit_w22 = _strip_pcurve(unit, pa, pb, uva, uvb, w22_cap)
+                if fit_w22 is not None:
+                    nodes, dm = fit_w22
         bound = max(v_gap_max, dm)
         tol = float(max(2e-7, bound * 1.15 + 2e-7))
         v_tol = float(max(2e-7, v_gap_max * 1.15 + 2e-7))
@@ -10038,6 +10060,13 @@ def build_brep(
 
     # Collapse sub-micron STL micro-sliver edges (< 0.0006 mm) and merge coplanar split/sliver
     # planar regions to open SMLib's tolerance vise while still verifying deviation against untouched ref_mesh!
+    # Keep _collapse_micro_edges active so target_step_prec / vertex_gap_cap stay healthy on analytic seams;
+    # when opt-in B-Spline freeform fitting is enabled, skip QEM _decimate_retained_interiors so
+    # FreeformBSplinePass receives the intact smooth Stage 1 fillet meshes.
+    skip_predec = (
+        bool(cfg.allow_bspline_freeform)
+        and os.getenv("WAVE6_BSPLINE_SKIP_PREDECIMATE", "1") != "0"
+    )
     work_seg = (
         _collapse_micro_edges(seg, cfg.min_edge_collapse_mm, cfg.min_altitude_flip_mm)
         if cfg.enforce_smlib_vise and (cfg.min_edge_collapse_mm > 0.0 or cfg.min_altitude_flip_mm > 0.0)
@@ -10046,7 +10075,7 @@ def build_brep(
     if cfg.enforce_smlib_vise:
         work_seg = _merge_coplanar_adjacent_planes(work_seg)
     dec_tol = min(float(cfg.decimate_retained_tol_mm), 0.325 * float(cfg.tolerance_mm))
-    if dec_tol > 0.0:
+    if dec_tol > 0.0 and not skip_predec:
         work_seg = _decimate_retained_interiors(
             work_seg,
             tol_mm=dec_tol,

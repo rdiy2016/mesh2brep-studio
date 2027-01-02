@@ -10,8 +10,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepTools import BRepTools_ReShape
+from OCP.ShapeFix import ShapeFix_ShapeTolerance
 from OCP.Geom import (Geom_Line, Geom_Circle, Geom_Ellipse, Geom_Hyperbola,
                       Geom_Parabola, Geom_TrimmedCurve, Geom_BSplineCurve)
 from OCP.GeomAbs import GeomAbs_Line
@@ -51,6 +53,10 @@ _OCCT_ERRORS = tuple(
 
 def _wave21() -> bool:
     return os.environ.get("WAVE6_EXACT_CURVE_WAVE21", "1") != "0"
+
+
+def _wave22() -> bool:
+    return os.environ.get("WAVE6_EXACT_CURVE_WAVE22", "1") != "0"
 
 
 def _fit_errors():
@@ -433,7 +439,8 @@ def _pcurve(curve, lo, hi, face, anchor, limit):
     return pc, error
 
 
-def _make_edge(curve, ts, vertices, edges, faces, cap, tolerances=None):
+def _make_edge(curve, ts, vertices, edges, faces, cap, tolerances=None, *,
+               vtol_cap=None, out_vtols=None):
     # Only write to a fresh TEdge. MakeEdge and SameParameter can otherwise
     # raise tolerances on input vertices before a transaction has passed.
     lo, hi = float(ts[0]), float(ts[-1])
@@ -443,6 +450,8 @@ def _make_edge(curve, ts, vertices, edges, faces, cap, tolerances=None):
     if curve.IsPeriodic() and hi - lo > math.tau / 3:
         raise ValueError("wide_arc")
     first, last = vertices[0], vertices[-1]
+    need_vtols = []
+    vertex_tols = []
     for vertex, t in ((first, lo), (last, hi)):
         gap = BRep_Tool.Pnt_s(vertex).Distance(curve.Value(t))
         if tolerances is None:
@@ -451,14 +460,58 @@ def _make_edge(curve, ts, vertices, edges, faces, cap, tolerances=None):
             if vertex not in tolerances:
                 tolerances[vertex] = BRep_Tool.Tolerance_s(vertex)
             tolerance = tolerances[vertex]
+        vertex_tols.append(tolerance)
         if not gap <= min(tolerance, cap):
-            raise ValueError("endpoint")
+            if vtol_cap is not None and _wave22() and gap <= min(cap, vtol_cap):
+                need_vtols.append((vertex, tolerance, gap))
+            else:
+                raise ValueError("endpoint")
     anchor = edges[int(np.argmin(abs(ts[:-1] + ts[1:] - (lo + hi))))]
     pcs = [_pcurve(curve, lo, hi, f, anchor, cap / 1.5) for f in faces]
     tol = max(1e-7, 1.5 * max(err for pc, err in pcs))
     if tol > cap:
         raise ValueError("edge_tolerance")
     builder = BRep_Builder()
+    if need_vtols:
+        max_allow = min(cap, vtol_cap)
+        promoted = {}
+        for v, old_tol, gap in need_vtols:
+            req = max(gap * 1.05, tol)
+            if req > max_allow:
+                raise ValueError("endpoint")
+            promoted[v] = (old_tol, req)
+        # Validate on throwaway vertex copies so input TVertices stay untouched
+        # until the transaction commits in _reshape.
+        chk_edge = TopoDS_Edge()
+        builder.MakeEdge(chk_edge, curve, tol)
+        for v, old_t, ori in ((first, vertex_tols[0], TopAbs_FORWARD),
+                              (last, vertex_tols[1], TopAbs_REVERSED)):
+            tv = BRepBuilderAPI_MakeVertex(BRep_Tool.Pnt_s(v)).Vertex()
+            builder.UpdateVertex(tv, promoted[v][1] if v in promoted else old_t)
+            builder.Add(chk_edge, tv.Oriented(ori))
+        for face, (pc, _) in zip(faces, pcs):
+            builder.UpdateEdge(chk_edge, pc, face, tol)
+        builder.Range(chk_edge, lo, hi)
+        builder.SameRange(chk_edge, True)
+        builder.SameParameter(chk_edge, True)
+        if not (BRep_Tool.SameRange_s(chk_edge) and BRep_Tool.SameParameter_s(chk_edge)
+                and BRepCheck_Analyzer(chk_edge).IsValid()):
+            raise ValueError("edge_check")
+        edge = TopoDS_Edge()
+        builder.MakeEdge(edge, curve, tol)
+        builder.Add(edge, first.Oriented(TopAbs_FORWARD))
+        builder.Add(edge, last.Oriented(TopAbs_REVERSED))
+        for face, (pc, _) in zip(faces, pcs):
+            builder.UpdateEdge(edge, pc, face, tol)
+        builder.Range(edge, lo, hi)
+        builder.SameRange(edge, True)
+        builder.SameParameter(edge, True)
+        if not (BRep_Tool.SameRange_s(edge) and BRep_Tool.SameParameter_s(edge)):
+            raise ValueError("edge_check")
+        if out_vtols is not None:
+            for v, (old_tol, req) in promoted.items():
+                out_vtols.append((v, old_tol, req))
+        return edge
     edge = TopoDS_Edge()
     builder.MakeEdge(edge, curve, tol)
     builder.Add(edge, first.Oriented(TopAbs_FORWARD))
@@ -498,12 +551,16 @@ class _Change:
     old: list
     edge: TopoDS_Edge
     prefix: tuple | None = None
+    suffix: tuple | None = None
+    depth: int = 0
+    need_vtols: tuple = ()
 
 
 def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
-             kinds=None, tolerances=None):
+             kinds=None, tolerances=None, *, vtol_cap=None, depth=0):
     from ..builder import _project_chain_onto_curve
 
+    wave22 = _wave22()
     straight = min(5e-5, .0025 * tol)
     curved = min(2e-4, .01 * tol)
     try:
@@ -547,6 +604,7 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
         points = pts[a:b+1]
         for curve in candidates(points):
             line = isinstance(curve, Geom_Line)
+            out_vtols = []
             try:
                 branch = isinstance(curve, _Branch)
                 proj = (curve.project(points, curved) if branch
@@ -559,7 +617,8 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
                 if isinstance(curve, Geom_Hyperbola) and max(abs(ts[0]), abs(ts[-1])) > 4:
                     continue
                 limit = min(cap, 1.5 * (straight if line else curved))
-                edge = _make_edge(curve, ts, vs[a:b+1], es[a:b], faces, limit, tolerances)
+                edge = _make_edge(curve, ts, vs[a:b+1], es[a:b], faces, limit, tolerances,
+                                  vtol_cap=vtol_cap, out_vtols=out_vtols)
             except _fit_errors() as exc:
                 failures[str(exc)[:30]] += 1
                 continue
@@ -567,12 +626,14 @@ def _changes(pair, vs, es, pts, faces, units, tol, cap, failures, cache,
             # both wires. Match its intrinsic (FORWARD) sense here.
             if (ts[0] < ts[-1]) != TopExp.FirstVertex_s(es[a]).IsSame(vs[a]):
                 edge = TopoDS.Edge_s(edge.Reversed())
-            prefix = None
-            if not branch and not line and b - a > 2:
+            prefix = suffix = None
+            if not line and b - a > 2 and (not branch or wave22):
                 # Preserve an exact shorter alternative for a tight area budget.
                 m = a + (b - a + 1) // 2
                 prefix = (pair, vs[a:m+1], es[a:m], pts[a:m+1], faces, units, tol, cap)
-            yield _Change(pair, es[a:b], edge, prefix)
+                if wave22 and b - m >= 2:
+                    suffix = (pair, vs[m:b+1], es[m:b], pts[m:b+1], faces, units, tol, cap)
+            yield _Change(pair, es[a:b], edge, prefix, suffix, depth, tuple(out_vtols))
             return
         if b - a >= 3:
             # Favor even subchains to avoid stranding a single chord.
@@ -597,10 +658,12 @@ def _area_ok(face, new, original_area=None):
     return math.isclose(area, _area(new), rel_tol=1e-5, abs_tol=1e-5)
 
 
-def _filter_areas(faces, changes, failures, *, check_faces=False, areas=None):
+def _filter_areas(faces, changes, failures, *, check_faces=False, areas=None,
+                  cache=None, vtol_cap=None):
     # Reject locally before running any costly whole-solid checks. Bisection
     # on a single face also handles several individually small, additive
     # changes to its area. Check again after all incident faces have voted.
+    wave22 = _wave22()
     by_face = defaultdict(list)
     for n, change in enumerate(changes):
         for i in change.pair:
@@ -612,11 +675,35 @@ def _filter_areas(faces, changes, failures, *, check_faces=False, areas=None):
     if areas is None:
         areas = {}
 
+    def _face_valid(shape, items):
+        if not check_faces:
+            return True
+        bumped = []
+        setter = None
+        if wave22:
+            seen = {}
+            for c in items:
+                for v, old_tol, req in c.need_vtols:
+                    if req > seen.get(v, 0.0):
+                        seen[v] = req
+            if seen:
+                setter = ShapeFix_ShapeTolerance()
+                for v, req in seen.items():
+                    cur = BRep_Tool.Tolerance_s(v)
+                    if req > cur:
+                        bumped.append((v, cur))
+                        setter.SetTolerance(v, req, TopAbs_VERTEX)
+        try:
+            return BRepCheck_Analyzer(shape).IsValid()
+        finally:
+            if setter is not None:
+                for v, cur in bumped:
+                    setter.SetTolerance(v, cur, TopAbs_VERTEX)
+
     def accept(batch):
         trial = [changes[k] for k in kept + batch]
         new, _ = _replace(face, trial)
-        if (_area_ok(face, TopoDS.Face_s(new), areas[i])
-                and (not check_faces or BRepCheck_Analyzer(new).IsValid())):
+        if _area_ok(face, TopoDS.Face_s(new), areas[i]) and _face_valid(new, trial):
             kept.extend(batch)
         elif len(batch) > 1 and (_wave21() or len(batch) * 32 > len(indices)):
             mid = len(batch) // 2
@@ -631,12 +718,27 @@ def _filter_areas(faces, changes, failures, *, check_faces=False, areas=None):
                     if j != i and j not in queued:
                         pending.append(j)
                         queued.add(j)
-                if len(batch) == 1 and change.prefix is not None:
-                    shorter = next(_changes(*change.prefix, failures, None), None)
-                    if shorter is not None:
-                        changes[k] = shorter
-                        accept(batch)
-                        continue
+                if len(batch) == 1:
+                    if change.prefix is not None and (not wave22 or change.depth < 2):
+                        sub_cache = cache if wave22 else None
+                        sub_vtol = vtol_cap if wave22 else None
+                        shorter = next(_changes(*change.prefix, failures, sub_cache,
+                                                vtol_cap=sub_vtol, depth=change.depth + 1), None)
+                        if shorter is not None:
+                            changes[k] = shorter
+                            accept(batch)
+                            if k not in rejected:
+                                continue
+                    if wave22 and change.suffix is not None and change.depth < 2:
+                        # Only recover suffix if prefix itself could not fit the area budget.
+                        rejected.discard(k)
+                        shorter_s = next(_changes(*change.suffix, failures, cache,
+                                                  vtol_cap=vtol_cap, depth=change.depth + 1), None)
+                        if shorter_s is not None:
+                            changes[k] = shorter_s
+                            accept(batch)
+                            if k not in rejected:
+                                continue
                 rejected.add(k)
 
     while pending:
@@ -708,33 +810,59 @@ def _compact(ctx):
     if fast:
         owners = TopTools_IndexedDataMapOfShapeListOfShape()
         TopExp.MapShapesAndAncestors_s(original, TopAbs_EDGE, TopAbs_FACE, owners)
+    vtol_cap = None
     for pair, vs, es, pts in _chains(ctx, faces, kinds, owners):
         if before is None:
             before = (_audit(original, faces=faces, owners=owners, types=kinds, checked=checked)
                       if fast else _audit(original))
+            if _wave22():
+                vtol_cap = min(before.tolerances[1], before.tolerances[2])
         cap = min(5e-4, .025 * tol, before.tolerances[1])
         adjacent = [TopoDS.Face_s(faces.FindKey(i)) for i in pair]
         patches = [units.get(i) for i in pair]
         types = tuple(kinds[i] for i in pair) if fast else None
         changes.extend(_changes(pair, vs, es, pts, adjacent, patches, tol, cap, failures,
-                                cache, types, tolerances))
+                                cache, types, tolerances, vtol_cap=vtol_cap))
     if not changes:
         return {"applied": 0, "notes": f"no eligible trims, skipped={dict(failures)}"}
 
     areas = before.face_areas if fast else None
     accepted = []
+    accepted_vtols: dict = {}
+    orig_vtols: dict = {}
+    tol_setter = ShapeFix_ShapeTolerance()
     result = baseline = index = samples = mesh = None
     attempts = 0
     rejected = Counter()
 
+    def _apply_vtols(items):
+        trial = dict(accepted_vtols)
+        for c in items:
+            for v, old_tol, req in c.need_vtols:
+                if v not in orig_vtols:
+                    orig_vtols[v] = old_tol
+                if req > trial.get(v, 0.0):
+                    trial[v] = req
+        for v, req in trial.items():
+            if req > BRep_Tool.Tolerance_s(v):
+                tol_setter.SetTolerance(v, req, TopAbs_VERTEX)
+        return trial
+
+    def _restore_vtols(trial):
+        for v in trial:
+            target = accepted_vtols.get(v, orig_vtols[v])
+            if abs(BRep_Tool.Tolerance_s(v) - target) > 0.0:
+                tol_setter.SetTolerance(v, target, TopAbs_VERTEX)
+
     def attempt(batch):
-        nonlocal result, baseline, index, samples, mesh, attempts
+        nonlocal result, baseline, index, samples, mesh, attempts, accepted_vtols
         # Replay from the original, including previously accepted batches.
         # Bound the number of whole-solid audits on pathological inputs.
         if attempts >= 6:
             rejected["retry_limit"] += len(batch)
             return
         attempts += 1
+        trial_vtols = _apply_vtols(batch) if _wave22() else {}
         try:
             candidate, op, after = _reshape(original, faces, accepted + batch, before)
             if baseline is None:
@@ -744,13 +872,16 @@ def _compact(ctx):
             if any(new > min(tol, old + .05 * tol) for old, new in zip(baseline, dev)):
                 raise ValueError("deviation_growth")
         except ((ValueError, RuntimeError) + _OCCT_ERRORS if _wave21() else (ValueError, RuntimeError)) as exc:
+            if trial_vtols:
+                _restore_vtols(trial_vtols)
             failures[str(exc)[:30]] += 1
             # A single invalid wire can exhaust the global retry limit and
             # strand unrelated chains. Isolate failures on incident faces,
             # then replay survivors through the full solid and distance gates.
             if (attempts == 1 and str(exc) == "brepcheck" and len(batch) > 1
                     and os.environ.get("WAVE6_EXACT_LOCAL_RETRY", "1") != "0"):
-                local = _filter_areas(faces, list(batch), failures, check_faces=True, areas=areas)
+                local = _filter_areas(faces, list(batch), failures, check_faces=True,
+                                      areas=areas, cache=cache, vtol_cap=vtol_cap)
                 if len(local) < len(batch) or any(a is not b for a, b in zip(local, batch)):
                     rejected["local_check"] += len(batch) - len(local)
                     if local:
@@ -764,9 +895,10 @@ def _compact(ctx):
                 rejected[str(exc)[:40]] += len(batch)
             return
         accepted.extend(batch)
+        accepted_vtols = trial_vtols
         result = candidate, op, dev, after
 
-    selected = _filter_areas(faces, changes, failures, areas=areas)
+    selected = _filter_areas(faces, changes, failures, areas=areas, cache=cache, vtol_cap=vtol_cap)
     if len(selected) < len(changes):
         rejected["area"] = len(changes) - len(selected)
     if selected:
@@ -783,6 +915,8 @@ def _compact(ctx):
     removed = sum(len(c.old) - 1 for c in accepted)
     counts = Counter(BRepAdaptor_Curve(c.edge).GetType().name.removeprefix("GeomAbs_")
                      for c in accepted)
+    vtol_bumped = len(accepted_vtols)
+    extra = f", vtols={vtol_bumped}" if vtol_bumped else ""
     return {"applied": len(accepted), "rolled_back": len(changes) - len(accepted),
-            "notes": f"removed={removed}, curves={dict(counts)}, rejected={dict(rejected)}, "
+            "notes": f"removed={removed}, curves={dict(counts)}{extra}, rejected={dict(rejected)}, "
                      f"attempts={attempts}, skipped={dict(failures)}"}
