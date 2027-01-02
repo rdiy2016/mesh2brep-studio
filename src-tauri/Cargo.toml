@@ -1,6 +1,6 @@
 [package]
 name = "mesh2brep-studio"
-version = "0.1.0"
+version = "0.1.2"
 description = "Offline 3-Stage CAD Reconstruction & AI Debugging Cockpit (Apache-2.0)"
 authors = ["Mesh2BRep Studio Contributors"]
 license = "Apache-2.0"
