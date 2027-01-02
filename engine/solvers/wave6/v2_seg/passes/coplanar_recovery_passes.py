@@ -293,7 +293,9 @@ class CreaseSplitAnalyticPass:
             return False
         limit = min(ctx.cfg.vertex_budget_mm, ctx.cfg.fit_budget_mm)
         return limit > 0.0 and any(
-            r.kind == "retained_facet" and r.face_count >= ctx.cfg.min_curved_faces
+            r.kind == "retained_facet"
+            and not r.params.get("is_helical_thread")
+            and r.face_count >= ctx.cfg.min_curved_faces
             for r in ctx.seg.regions
         )
 
@@ -309,7 +311,7 @@ class CreaseSplitAnalyticPass:
         kind_counts: dict[str, int] = {}
 
         for r in seg.regions:
-            if r.kind != "retained_facet" or r.face_count < cfg.min_curved_faces:
+            if r.kind != "retained_facet" or r.params.get("is_helical_thread") or r.face_count < cfg.min_curved_faces:
                 continue
             ids = np.sort(np.asarray(r.face_indices, dtype=np.int32))
             sub_ccs = _split_components_barriers(
@@ -434,7 +436,8 @@ class AnchoredPlanarFacetPass:
             return False
         limit = min(ctx.cfg.vertex_budget_mm, ctx.cfg.fit_budget_mm)
         return limit > 0.0 and any(
-            r.kind == "retained_facet" and r.face_count >= 2 for r in ctx.seg.regions
+            r.kind == "retained_facet" and not r.params.get("is_helical_thread") and r.face_count >= 2
+            for r in ctx.seg.regions
         )
 
     def apply(self, ctx: SegPassContext) -> dict[str, Any]:
@@ -452,7 +455,7 @@ class AnchoredPlanarFacetPass:
         sub_hits = 0
 
         for r in seg.regions:
-            if r.kind != "retained_facet" or r.face_count < 2:
+            if r.kind != "retained_facet" or r.params.get("is_helical_thread") or r.face_count < 2:
                 continue
             ids = np.sort(np.asarray(r.face_indices, dtype=np.int32))
             # Path 1: whole retained region (handles multi-row/open anchored strict planes
@@ -567,7 +570,8 @@ class CoplanarSubfacetPass:
             return False
         limit = min(ctx.cfg.vertex_budget_mm, ctx.cfg.fit_budget_mm)
         return limit > 0.0 and any(
-            r.kind == "retained_facet" and r.face_count >= 2 for r in ctx.seg.regions
+            r.kind == "retained_facet" and not r.params.get("is_helical_thread") and r.face_count >= 2
+            for r in ctx.seg.regions
         )
 
     @classmethod
@@ -622,7 +626,7 @@ class CoplanarSubfacetPass:
         t2_area = self.tier2_area_factor * cfg.min_curved_area_mm2
 
         for r in seg.regions:
-            if r.kind != "retained_facet" or r.face_count < 2:
+            if r.kind != "retained_facet" or r.params.get("is_helical_thread") or r.face_count < 2:
                 continue
             ids = np.sort(np.asarray(r.face_indices, dtype=np.int32))
             sub_ccs = _split_components(

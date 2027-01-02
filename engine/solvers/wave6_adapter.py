@@ -268,7 +268,10 @@ class Wave6Segmenter:
         seg = segment_stl(stl_path, config=cfg, neural_priors=priors, pass_registry=seg_pass_reg)
 
         if callable(cb):
-            cb(0.75, f"Stage 1 曲面分割完成（识别 {len(seg.regions)} 个区域），正在保存分割缓存与算子溯源...", "")
+            th_rids = (seg.metadata or {}).get("helical_thread_region_ids") or []
+            th_tris = int((seg.metadata or {}).get("helical_thread_faces_total") or 0)
+            th_detail = f"🔩 已识别并保形跳过螺旋螺纹区（{th_tris:,} 片三角，零几何改动）" if th_rids else ""
+            cb(0.75, f"Stage 1 曲面分割完成（识别 {len(seg.regions)} 个区域），正在保存分割缓存与算子溯源...", th_detail)
 
         seg_prefix = out_dir / "wave6_seg"
         save_segmentation(seg, seg_prefix)
@@ -483,6 +486,7 @@ class Wave6Builder:
             allow_bspline_freeform=allow_bspline,
             run_safe_unify_on_hybrid=bool(options.get("run_safe_unify_on_hybrid", True)),
             pass_registry=v2_pass_reg,
+            progress_cb=cb if callable(cb) else None,
         )
         _, breport = build_brep(reg_seg, step_out=step_out, config=bcfg)
         bdict = breport.to_dict() if hasattr(breport, "to_dict") else {}

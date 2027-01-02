@@ -107,6 +107,24 @@ class StrictFinalizeAndGuardPass:
         )
         seg = _release_fragmented_planes(seg, ctx.feat, ctx.cfg)
         seg = _rebuild_bands(seg, ctx.feat, ctx.cfg, _find_cap_bands(seg, ctx.feat, ctx.cfg))
+        thread_bands = ctx.metadata.get("helical_thread_bands") or []
+        if thread_bands:
+            thread_rids: list[int] = []
+            thread_tris_total = 0
+            for r in seg.regions:
+                if r.kind != "retained_facet" or r.face_indices is None or len(r.face_indices) == 0:
+                    continue
+                r_set = set(int(f) for f in r.face_indices.tolist())
+                for tb in thread_bands:
+                    ov = len(r_set & tb["faces"])
+                    if ov >= max(1, int(0.90 * len(r_set))):
+                        r.params.update(tb["info"])
+                        thread_rids.append(int(r.region_id))
+                        thread_tris_total += int(r.face_count)
+                        break
+            if thread_rids:
+                seg.metadata["helical_thread_region_ids"] = thread_rids
+                seg.metadata["helical_thread_faces_total"] = thread_tris_total
         ctx.seg = seg
         return {
             "applied": len(seg.regions),

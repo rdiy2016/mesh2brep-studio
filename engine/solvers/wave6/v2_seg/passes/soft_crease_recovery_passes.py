@@ -90,7 +90,9 @@ class SoftCreaseAnalyticPass:
         limit = min(ctx.cfg.vertex_budget_mm, ctx.cfg.fit_budget_mm)
         min_r = max(16, int(ctx.cfg.min_curved_faces) * 2)
         return limit > 0.0 and any(
-            r.kind == "retained_facet" and min_r <= r.face_count <= self.max_region_faces
+            r.kind == "retained_facet"
+            and not r.params.get("is_helical_thread")
+            and min_r <= r.face_count <= self.max_region_faces
             for r in ctx.seg.regions
         )
 
@@ -109,7 +111,7 @@ class SoftCreaseAnalyticPass:
         kind_counts: dict[str, int] = {}
 
         for r in seg.regions:
-            if r.kind != "retained_facet" or r.face_count < min_r or r.face_count > self.max_region_faces:
+            if r.kind != "retained_facet" or r.params.get("is_helical_thread") or r.face_count < min_r or r.face_count > self.max_region_faces:
                 continue
             remaining = np.sort(np.asarray(r.face_indices, dtype=np.int32))
             promoted: list[Any] = []
@@ -256,7 +258,8 @@ class AnchoredSliverPlanePass:
             return False
         limit = min(ctx.cfg.vertex_budget_mm, ctx.cfg.fit_budget_mm)
         return limit > 0.0 and any(
-            r.kind == "retained_facet" and r.face_count >= 2 for r in ctx.seg.regions
+            r.kind == "retained_facet" and not r.params.get("is_helical_thread") and r.face_count >= 2
+            for r in ctx.seg.regions
         )
 
     def apply(self, ctx: SegPassContext) -> dict[str, Any]:
@@ -272,7 +275,7 @@ class AnchoredSliverPlanePass:
         recovered_tris = 0
 
         for r in seg.regions:
-            if r.kind != "retained_facet" or r.face_count < 2:
+            if r.kind != "retained_facet" or r.params.get("is_helical_thread") or r.face_count < 2:
                 continue
             ids = np.sort(np.asarray(r.face_indices, dtype=np.int32))
             if not bool(fixed_verts[feat.faces[ids]].all()):

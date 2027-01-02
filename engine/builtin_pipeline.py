@@ -215,8 +215,17 @@ class BuiltinVerifier:
                 wall_seconds=round(time.perf_counter() - t0, 2),
             )
 
-        mesh_tmp = out_dir / "verify_mesh.json"
-        insp = inspect_step_with_occt(Path(step_path), mesh_tmp, deflection=0.015)
+        cached_insp = options.get("_cached_step_inspect")
+        if (
+            isinstance(cached_insp, dict)
+            and cached_insp.get("step_path") == str(Path(step_path).resolve())
+            and isinstance(cached_insp.get("metrics"), dict)
+            and cached_insp.get("verts") is not None
+        ):
+            insp = cached_insp
+        else:
+            mesh_tmp = out_dir / "verify_mesh.json"
+            insp = inspect_step_with_occt(Path(step_path), mesh_tmp, deflection=0.015)
         m = insp["metrics"]
 
         # Exact bidirectional point-to-triangle surface Hausdorff approximation
@@ -828,6 +837,7 @@ class StudioEngine:
         out: dict[str, Any] = {"part_id": part_id}
         seg_node = self.db.get_node(parent_seg_id) if parent_seg_id else None
         brep_node = self.db.get_node(parent_brep_id) if parent_brep_id else None
+        cached_s2_inspect: dict[str, Any] | None = None
 
         if "seg" in stages:
             _emit_stage("seg", 0.0, "Stage 1 分割", f"启动曲面分割 ({s1.plugin_id})", f"{part['display_name']} · {part['triangle_count']:,} tris")
@@ -919,6 +929,7 @@ class StudioEngine:
 
             brep_mesh = s2_dir / "brep.mesh.json"
             brep_png = ""
+            cached_s2_inspect: dict[str, Any] | None = None
             m2 = res2.to_dict()
             s2_extra = dict(res2.extra or {})
             if isinstance(m2.get("extra"), dict):
@@ -931,6 +942,7 @@ class StudioEngine:
                 insp = inspect_step_with_occt(
                     Path(res2.step_path),
                     brep_mesh,
+                    deflection=0.015,
                     surface_provenance={
                         "region_operator_map": s2_extra.get("region_operator_map") or {},
                         "fallback_warnings": s2_extra.get("fallback_warnings") or res2.fallback_warnings or [],
@@ -938,6 +950,7 @@ class StudioEngine:
                         "stage1_tri_rids": s2_extra.get("stage1_tri_rids"),
                     },
                 )
+                cached_s2_inspect = {**insp, "step_path": str(Path(res2.step_path).resolve())}
                 m2.update(insp["metrics"])
                 if pil_available():
                     p = s2_dir / "brep_4view.png"
@@ -1001,7 +1014,11 @@ class StudioEngine:
                 brep_node = breps[0]
             _emit_stage("verify", 0.1, "Stage 3 验真", "正在执行 OCCT 拓扑有效性与 STL↔STEP 精确双向偏差校验...", "")
             s3_dir = self.db.assets_dir / "nodes" / f"{part_id}_verify_{run_tag}"
-            res3 = s3.run_stage3(stl_path, Path(brep_node["step_path"]) if brep_node.get("step_path") else Path(""), s3_dir, options=options)
+            s3_opts = dict(options)
+            if cached_s2_inspect is not None and brep_node.get("step_path"):
+                if str(Path(brep_node["step_path"]).resolve()) == cached_s2_inspect.get("step_path"):
+                    s3_opts["_cached_step_inspect"] = cached_s2_inspect
+            res3 = s3.run_stage3(stl_path, Path(brep_node["step_path"]) if brep_node.get("step_path") else Path(""), s3_dir, options=s3_opts)
             verify_node = self.db.record_node(
                 part_id=part_id,
                 stage="verify",

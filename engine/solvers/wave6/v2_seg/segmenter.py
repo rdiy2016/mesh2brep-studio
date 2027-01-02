@@ -3185,7 +3185,11 @@ def segment_mesh(
     # Compare entire partitions. Mixing individual faces from two independently
     # grown segmentations would invalidate protected edges and junction chains.
     if cfg.guard_normal_injection:
-        retained = sum(r.face_count for r in chosen.regions if r.kind == "retained_facet")
+        retained = sum(
+            r.face_count
+            for r in chosen.regions
+            if r.kind == "retained_facet" and not r.params.get("is_helical_thread")
+        )
         if retained >= max(cfg.min_split_faces, 0.01 * len(feat.faces)):
             tris = feat.triangles
             cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])

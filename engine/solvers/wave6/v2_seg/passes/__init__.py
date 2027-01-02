@@ -27,6 +27,7 @@ from .coplanar_recovery_passes import (
     CreaseSplitAnalyticPass,
 )
 from .fast_single_primitive_pass import FastSinglePrimitivePass
+from .helical_thread_bypass_pass import HelicalThreadBypassPass
 from .residual_strip_pass import ResidualStripPass
 from .anchored_quad_pass import AnchoredQuadPass
 from .soft_crease_recovery_passes import (
@@ -49,6 +50,7 @@ def create_default_seg_registry(extra_passes: list[Any] | None = None) -> SegPas
     }
     builtin = (
         FastSinglePrimitivePass(),
+        HelicalThreadBypassPass(),
         CoaxialMeridianSplitPass(),
         CoaxialNarrowArcConePass(),
         CompositeVsaDecomposePass(),
@@ -80,6 +82,7 @@ __all__ = [
     "CoplanarSubfacetPass",
     "CreaseSplitAnalyticPass",
     "FastSinglePrimitivePass",
+    "HelicalThreadBypassPass",
     "HierarchicalMergePass",
     "ResidualStripPass",
     "SegAtomicPass",

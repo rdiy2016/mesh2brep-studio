@@ -374,6 +374,8 @@ def inspect_step_with_occt(
     all_ft: list[int] = []
     all_face_ids: list[int] = []
     brep_faces_meta: list[dict[str, Any]] = []
+    pending_sample_pts: list[list[float]] = []
+    pending_sample_ranges: list[tuple[int, int]] = []
     surf_counts = {v["key"]: 0 for v in SURFACE_TYPES.values()}
     fallback_warnings_in = list((surface_provenance or {}).get("fallback_warnings") or [])
     fallback_faces_count = 0
@@ -460,16 +462,12 @@ def inspect_step_with_occt(
 
         surf_counts[SURFACE_TYPES[code]["key"]] += 1
 
-        gp = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(face, gp)
-        f_area = round(float(gp.Mass()), 4)
-        cm = gp.CentreOfMass()
-        f_cent = [round(float(cm.X()), 3), round(float(cm.Y()), 3), round(float(cm.Z()), 3)]
         f_tol = float(BRep_Tool.Tolerance_s(face))
-
         loc = TopLoc_Location()
         tri_h = BRep_Tool.Triangulation_s(face, loc)
         face_sample_pts: list[list[float]] = []
+        tri_fast_area: float | None = None
+        tri_fast_cent: list[float] | None = None
         if tri_h is not None:
             trsf = loc.Transformation()
             rev = face.Orientation() == TopAbs_REVERSED
@@ -483,33 +481,85 @@ def inspect_step_with_occt(
                 p1 = tri_h.Node(i1).Transformed(trsf)
                 p2 = tri_h.Node(i2).Transformed(trsf)
                 p3 = tri_h.Node(i3).Transformed(trsf)
-                all_tris.append([
-                    [p1.X(), p1.Y(), p1.Z()],
-                    [p2.X(), p2.Y(), p2.Z()],
-                    [p3.X(), p3.Y(), p3.Z()],
-                ])
+                x1, y1, z1 = p1.X(), p1.Y(), p1.Z()
+                x2, y2, z2 = p2.X(), p2.Y(), p2.Z()
+                x3, y3, z3 = p3.X(), p3.Y(), p3.Z()
+                all_tris.append([[x1, y1, z1], [x2, y2, z2], [x3, y3, z3]])
                 all_ft.append(code)
                 all_face_ids.append(face_id)
+                if code == 5 and n_ft == 1:
+                    ux, uy, uz = x2 - x1, y2 - y1, z2 - z1
+                    vx, vy, vz = x3 - x1, y3 - y1, z3 - z1
+                    cx = uy * vz - uz * vy
+                    cy = uz * vx - ux * vz
+                    cz = ux * vy - uy * vx
+                    tri_fast_area = round(0.5 * math.sqrt(cx * cx + cy * cy + cz * cz), 4)
+                    tri_fast_cent = [round((x1 + x2 + x3) / 3.0, 3), round((y1 + y2 + y3) / 3.0, 3), round((z1 + z2 + z3) / 3.0, 3)]
                 if (ti - 1) % sample_step == 0 and len(face_sample_pts) < 25:
-                    face_sample_pts.append([
-                        (p1.X() + p2.X() + p3.X()) / 3.0,
-                        (p1.Y() + p2.Y() + p3.Y()) / 3.0,
-                        (p1.Z() + p2.Z() + p3.Z()) / 3.0,
-                    ])
+                    face_sample_pts.append([(x1 + x2 + x3) / 3.0, (y1 + y2 + y3) / 3.0, (z1 + z2 + z3) / 3.0])
+
+        if tri_fast_area is not None and tri_fast_cent is not None:
+            f_area = tri_fast_area
+            f_cent = tri_fast_cent
+        else:
+            gp = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, gp)
+            f_area = round(float(gp.Mass()), 4)
+            cm = gp.CentreOfMass()
+            f_cent = [round(float(cm.X()), 3), round(float(cm.Y()), 3), round(float(cm.Z()), 3)]
 
         stype_key = SURFACE_TYPES[code]["key"]
+        s_start = len(pending_sample_pts)
+        if face_sample_pts:
+            pending_sample_pts.extend(face_sample_pts)
+        else:
+            pending_sample_pts.append(f_cent)
+        pending_sample_ranges.append((s_start, len(pending_sample_pts)))
+
+        brep_faces_meta.append(
+            {
+                "face_id": face_id,
+                "surface_type": stype_key,
+                "occt_type": stype_name,
+                "code": code,
+                "is_retained_tri": code == 5,
+                "is_fallback": False,
+                "area_mm2": f_area,
+                "tolerance_mm": float(f"{f_tol:.2e}"),
+                "n_edges": e_cnt,
+                "seam_edges": face_seams,
+                "edge_types": edge_type_counts,
+                "centroid": f_cent,
+                "params": f_params,
+                "source_region_id": None,
+                "stage1_kind": "",
+                "stage1_passes": [],
+                "stage2_passes": [],
+                "demotion_reason": "",
+            }
+        )
+        exp.Next()
+
+    if not all_tris:
+        raise RuntimeError(f"OCCT produced 0 tessellated triangles for {step_path}")
+
+    # Resolve per-face Stage 1/2 provenance in a SINGLE vectorized KD-Tree batch query!
+    batch_nn: np.ndarray | None = None
+    if s1_tree is not None and s1_tri_rids is not None and region_op_map and pending_sample_pts:
+        _, nn_all = s1_tree.query(np.asarray(pending_sample_pts, dtype=np.float64), k=1)
+        batch_nn = np.atleast_1d(nn_all)
+
+    for f_idx_m, fmeta in enumerate(brep_faces_meta):
+        stype_key = fmeta["surface_type"]
         matched_reg = None
-        if s1_tree is not None and s1_tri_rids is not None and region_op_map:
-            q_pts = np.asarray(face_sample_pts if face_sample_pts else [f_cent], dtype=np.float64)
-            _, nn_idx = s1_tree.query(q_pts, k=1)
-            rids_hit = [int(s1_tri_rids[int(idx)]) for idx in np.atleast_1d(nn_idx)]
+        if batch_nn is not None and s1_tri_rids is not None and region_op_map:
+            s0, s1_end = pending_sample_ranges[f_idx_m]
+            rids_hit = [int(s1_tri_rids[int(idx)]) for idx in batch_nn[s0:s1_end]]
             votes: dict[int, int] = {}
             for rid_v in rids_hit:
                 if rid_v >= 0 and str(rid_v) in region_op_map:
                     votes[rid_v] = votes.get(rid_v, 0) + 1
             if votes:
-                # For planar/retained faces, do NOT bias away from a peeled curved Stage 1 region:
-                # trust geometric proximity majority vote unless exact kind matches with >=50% votes!
                 top_cnt, top_rid = max((cnt, rid_v) for rid_v, cnt in votes.items())
                 same_kind = [
                     (cnt, rid_v)
@@ -522,48 +572,28 @@ def inspect_step_with_occt(
                 else:
                     best_rid = top_rid
                 matched_reg = region_op_map.get(str(best_rid))
-        if matched_reg is None:
-            matched_reg = _match_brep_face_to_region(stype_key, f_cent, f_params, region_op_list)
+        if matched_reg is None and region_op_list:
+            matched_reg = _match_brep_face_to_region(stype_key, fmeta["centroid"], fmeta["params"], region_op_list)
 
-        s1_kind_m = "" if matched_reg is None else str(matched_reg.get("stage1_kind", ""))
-        dem_r = "" if matched_reg is None else str(matched_reg.get("demotion_reason", ""))
-        peel_r = "" if matched_reg is None else str(matched_reg.get("peel_reason", ""))
-        is_fallback_face = False
-        if stype_key in ("plane", "retained"):
-            if dem_r:
-                is_fallback_face = True
-            elif peel_r and s1_kind_m in ("cylinder", "cone", "sphere", "torus"):
-                is_fallback_face = True
-                dem_r = peel_r
-        if is_fallback_face:
-            fallback_faces_count += 1
-
-        brep_faces_meta.append(
-            {
-                "face_id": face_id,
-                "surface_type": stype_key,
-                "occt_type": stype_name,
-                "code": code,
-                "is_retained_tri": code == 5,
-                "is_fallback": is_fallback_face,
-                "area_mm2": f_area,
-                "tolerance_mm": float(f"{f_tol:.2e}"),
-                "n_edges": e_cnt,
-                "seam_edges": face_seams,
-                "edge_types": edge_type_counts,
-                "centroid": f_cent,
-                "params": f_params,
-                "source_region_id": None if matched_reg is None else matched_reg.get("region_id"),
-                "stage1_kind": s1_kind_m,
-                "stage1_passes": [] if matched_reg is None else list(matched_reg.get("stage1_passes") or []),
-                "stage2_passes": [] if matched_reg is None else list(matched_reg.get("stage2_passes") or []),
-                "demotion_reason": dem_r,
-            }
-        )
-        exp.Next()
-
-    if not all_tris:
-        raise RuntimeError(f"OCCT produced 0 tessellated triangles for {step_path}")
+        if matched_reg is not None:
+            s1_kind_m = str(matched_reg.get("stage1_kind", ""))
+            dem_r = str(matched_reg.get("demotion_reason", ""))
+            peel_r = str(matched_reg.get("peel_reason", ""))
+            is_fallback_face = False
+            if stype_key in ("plane", "retained"):
+                if dem_r:
+                    is_fallback_face = True
+                elif peel_r and s1_kind_m in ("cylinder", "cone", "sphere", "torus"):
+                    is_fallback_face = True
+                    dem_r = peel_r
+            if is_fallback_face:
+                fallback_faces_count += 1
+            fmeta["is_fallback"] = is_fallback_face
+            fmeta["source_region_id"] = matched_reg.get("region_id")
+            fmeta["stage1_kind"] = s1_kind_m
+            fmeta["stage1_passes"] = list(matched_reg.get("stage1_passes") or [])
+            fmeta["stage2_passes"] = list(matched_reg.get("stage2_passes") or [])
+            fmeta["demotion_reason"] = dem_r
 
     # Extract TRUE STEP B-Rep topological edges + compact interactive picking polylines
     ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
@@ -618,9 +648,12 @@ def inspect_step_with_occt(
                     target_segs.append(pts[k + 1])
 
                 if len(brep_edges_meta) < 10000:
-                    egp = GProp_GProps()
-                    BRepGProp.LinearProperties_s(edge, egp)
-                    elen = round(float(egp.Mass()), 4)
+                    if ctype == GeomAbs_Line and len(pts) == 2:
+                        elen = round(float(math.dist(pts[0], pts[1])), 4)
+                    else:
+                        egp = GProp_GProps()
+                        BRepGProp.LinearProperties_s(edge, egp)
+                        elen = round(float(egp.Mass()), 4)
                     etol = float(BRep_Tool.Tolerance_s(edge))
                     erad = None
                     if ctype == GeomAbs_Circle:

@@ -130,6 +130,7 @@ class BuilderConfig:
     compact_retained_facets: bool = True
     allow_bspline_freeform: bool = False
     pass_registry: Any | None = None
+    progress_cb: Any | None = None
 
 
 @dataclass
@@ -8965,7 +8966,9 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
     stage1_freeform_tris: set[int] = {
         int(t_ff)
         for r_ff in seg.regions
-        if r_ff.kind == "retained_facet" and r_ff.face_indices is not None
+        if r_ff.kind == "retained_facet"
+        and not r_ff.params.get("is_helical_thread")
+        and r_ff.face_indices is not None
         for t_ff in r_ff.face_indices.tolist()
     }
     stage1_freeform_tri_keys: set[tuple[int, int, int]] = {
@@ -9970,6 +9973,8 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             single_tris = [t for t in single_tris if t not in arc_faces]
 
     if compact_facets and not preserve_network and pass_registry.ordered_passes(phase="post_build_compact"):
+        if callable(cfg.progress_cb):
+            cfg.progress_cb(0.66, "正在执行残余边缘/平面压实与水密缝合...", f"保留解析面 {len(analytic_faces)} · 待缝合碎片 {len(single_tris)}")
         post_ctx = V2PassContext(
             phase="post_build_compact",
             seg=seg,
@@ -10359,6 +10364,8 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
     if fast_verify:
         post_sew._sewn_valid = (solid, solid.Oriented(solid.Orientation()), len(pass_trace),
                                 checked[1] if checked else None)
+    if callable(cfg.progress_cb):
+        cfg.progress_cb(0.74, "正在执行精确解析交线压缩与周期曲面无缝合并...", f"已水密闭合 ({len(all_faces_built)} 面)")
     pass_registry.run_phase("post_sew", post_sew)
     solid = post_sew.final_shape
 
@@ -10760,6 +10767,8 @@ def build_brep(
         work_seg = _merge_coplanar_adjacent_planes(work_seg)
     dec_tol = min(float(cfg.decimate_retained_tol_mm), 0.325 * float(cfg.tolerance_mm))
     if dec_tol > 0.0 and not skip_predec:
+        if callable(cfg.progress_cb):
+            cfg.progress_cb(0.48, "正在执行边界微边清理与保形网格压缩 (TB-002 QEM)...", f"公差预算 {dec_tol:.4f} mm")
         work_seg = _decimate_retained_interiors(
             work_seg,
             tol_mm=dec_tol,
@@ -10801,7 +10810,14 @@ def build_brep(
     ff_witness_rollbacks = 0
     if solid is None:
         cache = _RetryCache() if os.getenv("WAVE6_BATCH_PEEL_RETRY", "1") == "1" else None
-        for _ in range(cfg.max_demotion_rounds):
+        for round_idx in range(cfg.max_demotion_rounds):
+            if callable(cfg.progress_cb):
+                r_frac = min(0.64, 0.54 + 0.02 * round_idx)
+                cfg.progress_cb(
+                    r_frac,
+                    f"正在执行第 {round_idx + 1} 轮解析曲面求交与实体装配...",
+                    f"活跃解析区 {max(0, analytic_input - len(demoted_rids))} · 已降级 {len(demoted_rids)}",
+                )
             cand, bad_rids, bad_tris, cur_stats = _build_hybrid_once(
                 work_seg, work_mesh, demoted_rids, demotion_reasons, cfg, demoted_tris, source=seg, cache=cache,
                 freeform_blacklist_tri_keys=freeform_blacklist_tri_keys if witness_guard_w24 else None,
