@@ -56,6 +56,7 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
   torus: { label: "环面 Torus", color: "#a78bfa" },
   retained: { label: "残余三角 Retained", color: "#f43f5e" },
   retained_facet: { label: "保留自由/非初等面 Retained", color: "#f43f5e" },
+  non_elementary: { label: "非初等原网格（未重建）Non-Elem", color: "#f97316" },
   bspline: { label: "样条 Spline", color: "#fbbf24" },
   other: { label: "其他曲面 Other", color: "#cbd5e1" },
 };
@@ -1104,7 +1105,21 @@ export const Viewport3D: React.FC<Props> = ({
                 🎨 非初等自由曲面 B 样条拟合（来源 Stage 1 <span className="mono">Region #{info.source_region_id ?? "?"}</span>，仅限非初等面启用）
               </div>
             )}
-            {info && !info.is_fallback && !info.demotion_reason && info.surface_type !== "bspline" && info.stage1_kind === "retained_facet" && (
+            {info && !info.is_fallback && !info.demotion_reason && info.surface_type === "non_elementary" && (
+              <div
+                style={{
+                  background: "rgba(249,115,22,.14)",
+                  border: "1px solid rgba(249,115,22,.55)",
+                  borderRadius: 6,
+                  padding: "5px 7px",
+                  color: "#fb923c",
+                  fontSize: 11,
+                }}
+              >
+                🧩 非初等原网格（未重建 · 来源 Stage 1 <span className="mono">Region #{info.source_region_id ?? "?"}</span>）：已跳过解析与平面拼合，原样保留三角面以维持水密实体
+              </div>
+            )}
+            {info && !info.is_fallback && !info.demotion_reason && info.surface_type !== "bspline" && info.surface_type !== "non_elementary" && info.stage1_kind === "retained_facet" && (
               <div
                 style={{
                   background: "rgba(245,158,11,.13)",

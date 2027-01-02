@@ -3804,6 +3804,232 @@ def _merge_coplanar_adjacent_planes(seg: SegmentationResult) -> SegmentationResu
     )
 
 
+def _merge_coaxial_adjacent_cylinders(seg: SegmentationResult, tol_mm: float) -> SegmentationResult:
+    """Merge adjacent coaxial cylinder fragments split by collapsed micro-slivers or bowtie cuts.
+
+    After ``_collapse_micro_edges`` eliminates sub-micron degenerate rim slivers that forced
+    Stage 1 bowtie splitting, previously separated coaxial strips of the same cylinder become
+    cleanly edge-adjacent across smooth non-protected seams with zero pinched boundary loops.
+    Merging them before circumcircle anchoring & periodic splitting restores a single unified
+    cylinder region so ``pass_periodic_surface_unify`` can close it into one seamless face.
+    """
+    from ..v2_seg.geometry import evaluate_primitive
+
+    verts = seg.vertices
+    faces = seg.faces
+    rids = seg.face_region_ids.copy()
+    if len(faces) == 0 or len(seg.regions) < 2:
+        return seg
+
+    cyl_rids = {r.region_id for r in seg.regions if r.kind == "cylinder"}
+    if len(cyl_rids) < 2:
+        return seg
+
+    prot_set = (
+        {(min(int(u), int(v)), max(int(u), int(v))) for u, v in seg.protected_edges.tolist()}
+        if len(seg.protected_edges) > 0
+        else set()
+    )
+
+    tris = verts[faces]
+    cr = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    cr_norm = np.linalg.norm(cr, axis=1)
+    tri_areas = 0.5 * cr_norm
+    fn = cr / np.maximum(cr_norm[:, None], 1e-12)
+    cent = tris.mean(axis=1)
+
+    edge_owners: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for fi, (a, b, c) in enumerate(faces.tolist()):
+        for u, v in ((a, b), (b, c), (c, a)):
+            ek = (u, v) if u < v else (v, u)
+            edge_owners[ek].append(fi)
+
+    cos_smooth = math.cos(math.radians(15.0))
+    cyl_adj: dict[int, set[int]] = defaultdict(set)
+    for ek, owners in edge_owners.items():
+        if len(owners) != 2 or ek in prot_set:
+            continue
+        f0, f1 = owners[0], owners[1]
+        ra, rb = int(rids[f0]), int(rids[f1])
+        if ra == rb or ra not in cyl_rids or rb not in cyl_rids:
+            continue
+        if float(fn[f0] @ fn[f1]) < cos_smooth:
+            continue
+        cyl_adj[ra].add(rb)
+        cyl_adj[rb].add(ra)
+
+    if not cyl_adj:
+        return seg
+
+    reg_faces: dict[int, list[int]] = defaultdict(list)
+    for fi, rid in enumerate(rids.tolist()):
+        if rid in cyl_rids:
+            reg_faces[rid].append(fi)
+
+    # Precompute canonical (axis, origin, radius, radial_outward_sign) per cylinder region
+    cyl_geom: dict[int, tuple[np.ndarray, np.ndarray, float, int]] = {}
+    for rid in cyl_rids:
+        fidx = reg_faces.get(rid)
+        if not fidx:
+            continue
+        p = seg.regions[rid].params
+        if not p or "axis" not in p or "origin" not in p or "radius" not in p:
+            continue
+        ax = np.asarray(p["axis"], dtype=np.float64)
+        n_ax = float(np.linalg.norm(ax))
+        if n_ax < 1e-12:
+            continue
+        ax = ax / n_ax
+        ori = np.asarray(p["origin"], dtype=np.float64)
+        rad = float(p["radius"])
+        rel = cent[fidx] - ori
+        radial = rel - (rel @ ax)[:, None] * ax[None, :]
+        dots = np.sum(radial * fn[fidx], axis=1)
+        out_sign = 1 if float(np.median(dots)) >= 0.0 else -1
+        cyl_geom[rid] = (ax, ori, rad, out_sign)
+
+    parent = {rid: rid for rid in cyl_rids}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    cos_axis = math.cos(math.radians(0.25))
+    geom_tol = max(0.01, 0.5 * float(tol_mm))
+    for ra, nbs in cyl_adj.items():
+        if ra not in cyl_geom:
+            continue
+        ax_a, ori_a, r_a, sign_a = cyl_geom[ra]
+        for rb in nbs:
+            if rb <= ra or rb not in cyl_geom:
+                continue
+            fa_r, fb_r = find(ra), find(rb)
+            if fa_r == fb_r:
+                continue
+            ax_b, ori_b, r_b, sign_b = cyl_geom[rb]
+            if sign_a != sign_b:
+                continue
+            if abs(float(ax_a @ ax_b)) < cos_axis:
+                continue
+            if abs(r_a - r_b) > geom_tol:
+                continue
+            d_ori = ori_b - ori_a
+            axis_dist = float(np.linalg.norm(d_ori - float(d_ori @ ax_a) * ax_a))
+            if axis_dist > geom_tol:
+                continue
+            parent[fb_r] = fa_r
+
+    groups: dict[int, list[int]] = defaultdict(list)
+    for rid in cyl_rids:
+        groups[find(rid)].append(rid)
+
+    new_rids = rids.copy()
+    updated_params: dict[int, dict[str, Any]] = {}
+    max_err = 0.5 * float(tol_mm)
+    merged_any = False
+
+    for _, members in groups.items():
+        if len(members) < 2:
+            continue
+        all_f = np.concatenate([np.asarray(reg_faces[m], dtype=np.int32) for m in members if reg_faces.get(m)])
+        if len(all_f) < 4:
+            continue
+        if len(_connected_face_components(faces, all_f)) != 1:
+            continue
+        loops = _extract_directed_boundary_loops(faces, all_f)
+        if not loops or any(len(set(lp)) != len(lp) for lp in loops):
+            continue
+        keeper = max(members, key=lambda m: (len(reg_faces.get(m, ())), seg.regions[m].area_mm2))
+        p_keep = dict(seg.regions[keeper].params)
+        # Snap candidate radius to pooled circumcircle if >=75% of pooled vertices agree within 50 nm
+        ax_k = np.asarray(p_keep["axis"], dtype=np.float64)
+        ax_k = ax_k / max(float(np.linalg.norm(ax_k)), 1e-12)
+        ori_k = np.asarray(p_keep["origin"], dtype=np.float64)
+        uv_all = np.unique(faces[all_f])
+        rel_all = verts[uv_all] - ori_k
+        rad_all = np.linalg.norm(rel_all - (rel_all @ ax_k)[:, None] * ax_k[None, :], axis=1)
+        r_cand = float(np.percentile(rad_all, 60))
+        inl = np.abs(rad_all - r_cand) <= 5.0e-5
+        if float(np.mean(inl)) >= 0.75:
+            r_snap = float(np.median(rad_all[inl]))
+            if abs(r_snap - float(p_keep["radius"])) <= 0.005:
+                p_keep = dict(p_keep, radius=r_snap)
+        ev = evaluate_primitive(
+            "cylinder",
+            p_keep,
+            tris[all_f],
+            fn[all_f],
+            cent[all_f],
+            tri_areas[all_f],
+        )
+        if ev is None or ev.max_vertex_error_mm > max_err or ev.max_interior_error_mm > max_err:
+            continue
+        for m in members:
+            new_rids[reg_faces[m]] = keeper
+        updated_params[keeper] = p_keep
+        merged_any = True
+
+    if not merged_any:
+        return seg
+
+    mesh = trimesh.Trimesh(verts, faces, process=False)
+    present = sorted(set(new_rids.tolist()))
+    rid_remap = {old: new for new, old in enumerate(present)}
+    remapped_rids = np.array([rid_remap[int(x)] for x in new_rids], dtype=np.int32)
+    new_regions: list[RegionSpec] = []
+    for new_id, old_id in enumerate(present):
+        r = seg.regions[old_id]
+        fidx = np.flatnonzero(remapped_rids == new_id).astype(np.int32)
+        params_new = updated_params.get(old_id, dict(r.params))
+        if old_id in updated_params:
+            from .geometry import evaluate_region_errors
+
+            mv, mi, rms, ma = evaluate_region_errors("cylinder", params_new, verts, faces, fidx)
+        else:
+            mv, mi, rms, ma = (
+                r.max_vertex_error_mm,
+                r.max_interior_error_mm,
+                r.rms_error_mm,
+                r.max_normal_error_deg,
+            )
+        new_regions.append(
+            RegionSpec(
+                region_id=new_id,
+                kind=r.kind,
+                params=params_new,
+                area_mm2=float(np.sum(mesh.area_faces[fidx])),
+                max_vertex_error_mm=mv,
+                max_interior_error_mm=mi,
+                rms_error_mm=rms,
+                max_normal_error_deg=ma,
+                face_count=int(len(fidx)),
+                face_indices=fidx,
+            )
+        )
+
+    from engine.solvers.wave6.v2_seg.schema import compute_adjacencies
+
+    new_adjs = compute_adjacencies(
+        verts, faces, remapped_rids, seg.protected_edges, face_normals=mesh.face_normals
+    )
+    return SegmentationResult(
+        schema_version=seg.schema_version,
+        source_path=seg.source_path,
+        source_sha256=seg.source_sha256,
+        tolerance_mm=seg.tolerance_mm,
+        fit_budget_mm=seg.fit_budget_mm,
+        vertices=verts,
+        faces=faces,
+        face_region_ids=remapped_rids,
+        protected_edges=seg.protected_edges,
+        regions=new_regions,
+        adjacencies=new_adjs,
+        metadata=_remapped_metadata(seg, present),
+    )
+
+
 def _has_pinched_non_adjacent_segments(
     starts: np.ndarray,
     ends: np.ndarray,
@@ -9058,6 +9284,36 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             if 0 <= t_ff < len(faces):
                 freeform_lock_verts.update(int(v) for v in faces[t_ff].tolist())
 
+    # Non-elementary preserved mesh zones (e.g. helical threads & curved freeform blends):
+    # Keep watertightness while strictly forbidding planar quad/polygon merging or vertex shifts
+    # so non-elementary triangles are never disguised as reconstructed grey planes.
+    preserve_non_elem_w26 = os.getenv("WAVE6_PRESERVE_NONELEM_TRIS_W26", "1") != "0"
+    non_elem_stage1_tris: set[int] = (
+        {
+            int(t_ne)
+            for r_ne in seg.regions
+            if r_ne.kind == "retained_facet"
+            and (
+                bool(r_ne.params.get("is_helical_thread"))
+                or (not cfg.allow_bspline_freeform and bool(r_ne.params.get("non_elementary")))
+            )
+            and r_ne.face_indices is not None
+            for t_ne in r_ne.face_indices.tolist()
+        }
+        if preserve_non_elem_w26
+        else set()
+    )
+    non_elem_tri_keys: set[tuple[int, int, int]] = {
+        tuple(sorted((int(faces[t_ne, 0]), int(faces[t_ne, 1]), int(faces[t_ne, 2]))))
+        for t_ne in non_elem_stage1_tris
+        if 0 <= t_ne < len(faces)
+    }
+    non_elem_lock_verts: set[int] = set()
+    if non_elem_stage1_tris:
+        for t_ne in non_elem_stage1_tris:
+            if 0 <= t_ne < len(faces):
+                non_elem_lock_verts.update(int(v) for v in faces[t_ne].tolist())
+
     unsplit_ret_idx = np.array(
         [int(t) for t in retained_tris.tolist() if int(t) not in split_ret_tris],
         dtype=np.int32,
@@ -9074,10 +9330,12 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             locked_post = tight_ret_corners | seam_vertices | locked_exact_v
             for edge in chord_cache:
                 locked_post.update(edge)
-        # Keep true Stage 1 freeform vertices untouched so FreeformBSplinePass fits exact STL geometry
-        # and NEVER mixes Stage 1 non-elementary triangles with Stage 2 analytic fallback triangles!
+        # Keep true Stage 1 freeform & preserved non-elementary vertices untouched during post-demotion QEM
+        # so FreeformBSplinePass fits exact STL geometry and non-elementary triangles keep exact keys!
         if freeform_lock_verts:
             locked_post.update(freeform_lock_verts)
+        if non_elem_lock_verts:
+            locked_post.update(non_elem_lock_verts)
         for u_lk in units:
             for lp_lk in [u_lk.outer_loop, *u_lk.hole_loops]:
                 locked_post.update(lp_lk)
@@ -9087,7 +9345,7 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         for t_sp in split_ret_tris:
             locked_post.update(faces[t_sp].tolist())
         if (
-            freeform_lock_verts
+            (freeform_lock_verts or non_elem_lock_verts)
             and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
             and len(ret_work_faces) >= 1024
         ):
@@ -9419,6 +9677,26 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                     ret_work_faces = dec_unc_pf
                     consumed_ret_tris.clear()
 
+    non_elem_work_idx: list[int] = (
+        [
+            t_w
+            for t_w in range(len(ret_work_faces))
+            if t_w not in consumed_ret_tris
+            and tuple(sorted((int(ret_work_faces[t_w, 0]), int(ret_work_faces[t_w, 1]), int(ret_work_faces[t_w, 2]))))
+            in non_elem_tri_keys
+        ]
+        if non_elem_tri_keys and len(ret_work_faces) > 0
+        else []
+    )
+    non_elem_work_set: set[int] = set(non_elem_work_idx)
+    non_elem_work_verts: set[int] = (
+        set(int(v) for v in ret_work_faces[non_elem_work_idx].ravel().tolist())
+        if non_elem_work_idx
+        else set()
+    )
+    if non_elem_work_verts:
+        tight_ret_corners = set(tight_ret_corners) | non_elem_work_verts
+
     if len(ret_work_faces) >= 2:
         # Dihedral-aware peel-and-merge coplanar polygon compaction:
         # - Uses up to min(4e-6, 0.16*U) on orthogonal walls (covering float32 STL noise!) while
@@ -9426,12 +9704,13 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         # - If 1-3 warped/pinched border triangles fail flatness or manifold/pinch checks, peels ONLY
         #   those border triangles (up to 2 rings) instead of exploding the entire flat wall!
         seed_tol_m = min(4.0e-6, 0.16 * target_step_prec)
+        skip_cl_set = consumed_ret_tris | non_elem_work_set
         if (
-            consumed_ret_tris
+            skip_cl_set
             and len(ret_work_faces) >= 1024
             and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
         ):
-            unconsumed_idx = [t for t in range(len(ret_work_faces)) if t not in consumed_ret_tris]
+            unconsumed_idx = [t for t in range(len(ret_work_faces)) if t not in skip_cl_set]
             if unconsumed_idx:
                 unc_v_mask = np.zeros(len(verts_snap_arr), dtype=bool)
                 unc_v_mask[ret_work_faces[unconsumed_idx].ravel()] = True
@@ -9687,14 +9966,14 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         # eligible to join cleaner coplanar sub-clusters!
         failed_seeds: set[int] = set()
         for seed_t in sorted(ret_list, key=lambda t: -ret_areas.get(t, 0.0)):
-            if seed_t in consumed_ret_tris or seed_t in failed_seeds:
+            if seed_t in consumed_ret_tris or seed_t in non_elem_work_set or seed_t in failed_seeds:
                 continue
             if ret_areas.get(seed_t, 0.0) <= 1e-12:
                 continue
             n_seed = ret_normals[seed_t]
             p_seed = verts_snap_arr[int(ret_work_faces[seed_t, 0])]
             cluster = [seed_t]
-            seen_local: set[int] = set(consumed_ret_tris) | {seed_t}
+            seen_local: set[int] = set(consumed_ret_tris) | non_elem_work_set | {seed_t}
             q_bfs = [seed_t]
             while q_bfs:
                 cur_t = q_bfs.pop()
@@ -9717,7 +9996,7 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                     failed_seeds.add(seed_t)
 
     rem_ret_tris = np.array(
-        [t for t in range(len(ret_work_faces)) if t not in consumed_ret_tris],
+        [t for t in range(len(ret_work_faces)) if t not in consumed_ret_tris and t not in non_elem_work_set],
         dtype=np.int32,
     )
     if cfg.merge_coplanar_retained_quads and len(rem_ret_tris) >= 2:
@@ -10145,7 +10424,7 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             else:
                 ring_sp.append(u_sp)
         emitted_poly = False
-        if len(ring_sp) >= 4 and len(set(ring_sp)) == len(ring_sp):
+        if t_sp not in non_elem_stage1_tris and len(ring_sp) >= 4 and len(set(ring_sp)) == len(ring_sp):
             try:
                 pts_sp = np.array(
                     [np.asarray(BRep_Tool.Pnt_s(get_vertex(vid_s)).Coord(), dtype=np.float64) for vid_s in ring_sp],
@@ -10232,6 +10511,10 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                 if f_sp is not None:
                     retained_faces.append(f_sp)
                     compaction["split_triangles"] += 1
+
+    if non_elem_work_idx:
+        single_tris.extend(non_elem_work_idx)
+        compaction["non_elementary_preserved_tris"] = len(non_elem_work_idx)
 
     for t in single_tris:
         a, b, c = ret_work_faces[t].tolist()
@@ -10911,6 +11194,9 @@ def build_brep(
     )
     if cfg.enforce_smlib_vise:
         work_seg = _merge_coplanar_adjacent_planes(work_seg)
+    if os.getenv("WAVE6_MERGE_COAXIAL_CYL_W26", "1") != "0":
+        work_seg.populate_face_indices()
+        work_seg = _merge_coaxial_adjacent_cylinders(work_seg, float(cfg.tolerance_mm))
     if os.getenv("WAVE6_CIRCUMCIRCLE_SNAP_W25", "1") != "0":
         work_seg.populate_face_indices()
         work_seg = _snap_circumcircle_cylinders(work_seg, float(cfg.tolerance_mm))

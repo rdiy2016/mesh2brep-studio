@@ -3246,6 +3246,28 @@ def segment_mesh(
                             reg_prov[str(r.region_id)] = ops
             chosen.metadata["region_provenance"] = reg_prov
 
+    # Tag curved/helical non-elementary Stage 1 retained regions so Stage 2 preserves them
+    # as untouched triangular facets instead of compacting them into fake planar polygons.
+    _cos_nonelem = float(np.cos(np.radians(15.0)))
+    for r_ne in chosen.regions:
+        if r_ne.kind != "retained_facet":
+            continue
+        if r_ne.params.get("is_helical_thread"):
+            r_ne.params["non_elementary"] = True
+            continue
+        f_ne = r_ne.face_indices
+        if f_ne is not None and len(f_ne) >= 16:
+            fn_ne = feat.face_normals[f_ne]
+            fa_ne = feat.face_areas[f_ne]
+            mean_n = np.sum(fn_ne * fa_ne[:, None], axis=0)
+            tot_a = float(np.sum(fa_ne))
+            mean_norm = float(np.linalg.norm(mean_n))
+            if tot_a > 1e-12 and mean_norm > 1e-12:
+                u_mean = mean_n / mean_norm
+                dots_ne = np.clip(fn_ne @ u_mean, -1.0, 1.0)
+                if (mean_norm / tot_a) < 0.96 or float(np.percentile(dots_ne, 10)) < _cos_nonelem:
+                    r_ne.params["non_elementary"] = True
+
     chosen.metadata["runtime_sec"] = round(time.perf_counter() - t0, 4)
     return chosen
 

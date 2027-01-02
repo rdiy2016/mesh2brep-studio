@@ -3285,7 +3285,7 @@ def regularize(
             )
             after_max_err = max(after_max_err, mi)
         else:
-            p = {}
+            p = dict(r.params or {})
             mv, mi, rms, mang = 0.0, 0.0, 0.0, 0.0
         new_regions.append(
             RegionSpec(

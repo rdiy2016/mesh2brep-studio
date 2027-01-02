@@ -27,6 +27,7 @@ const SURF_BAR_COLOR: Record<string, string> = {
   sphere: "#34d399",
   torus: "#a78bfa",
   bspline: "#fbbf24",
+  non_elementary: "#f97316",
   retained: "#f43f5e",
   other: "#cbd5e1",
 };

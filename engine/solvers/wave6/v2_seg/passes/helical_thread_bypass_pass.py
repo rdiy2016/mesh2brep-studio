@@ -159,6 +159,7 @@ def _detect_helical_thread_cc(
 
         info = {
             "is_helical_thread": True,
+            "non_elementary": True,
             "thread_axis": [round(float(x), 5) for x in ax],
             "thread_origin": [round(float(x), 4) for x in c0],
             "thread_r_min": round(float(r.min()), 4),

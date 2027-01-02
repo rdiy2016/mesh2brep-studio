@@ -363,4 +363,5 @@ export const SURFACE_COLORS: Record<number, { key: string; label: string; hex: s
   5: { key: "retained", label: "残余三角 Retained", hex: "#f43f5e" },
   6: { key: "bspline", label: "B样条自由面 BSpline", hex: "#fbbf24" },
   7: { key: "other", label: "其他 Other", hex: "#cbd5e1" },
+  8: { key: "non_elementary", label: "非初等原网格 Non-Elem", hex: "#f97316" },
 };

@@ -205,9 +205,9 @@ def export_mesh_json(
 
     bbox = compute_bbox(verts)
     if n_tris > max_tris:
-        # Keep ALL retained triangles (type==5) + uniformly sample remaining
-        ret_idx = np.where(ft == 5)[0]
-        other_idx = np.where(ft != 5)[0]
+        # Keep ALL retained & non-elementary triangles (type==5 or 8) + uniformly sample remaining
+        ret_idx = np.where((ft == 5) | (ft == 8))[0]
+        other_idx = np.where((ft != 5) & (ft != 8))[0]
         keep_other = max(1000, max_tris - min(len(ret_idx), max_tris // 2))
         if len(ret_idx) > max_tris // 2:
             ret_idx = ret_idx[np.linspace(0, len(ret_idx) - 1, max_tris // 2, dtype=int)]
@@ -588,12 +588,40 @@ def inspect_step_with_occt(
                     dem_r = peel_r
             if is_fallback_face:
                 fallback_faces_count += 1
+            reg_p = matched_reg.get("params") or {}
+            is_non_elem_reg = bool(
+                matched_reg.get("is_non_elementary")
+                or reg_p.get("non_elementary")
+                or reg_p.get("is_helical_thread")
+            )
+            if (
+                (fmeta["code"] == 5 or (fmeta["code"] == 0 and int(fmeta.get("n_edges", 0)) == 3))
+                and not is_fallback_face
+                and s1_kind_m == "retained_facet"
+                and is_non_elem_reg
+            ):
+                prev_key = SURFACE_TYPES[fmeta["code"]]["key"]
+                fmeta["code"] = 8
+                fmeta["surface_type"] = "non_elementary"
+                fmeta["is_non_elementary"] = True
+                fmeta["is_helical_thread"] = bool(matched_reg.get("is_helical_thread") or reg_p.get("is_helical_thread"))
+                surf_counts[prev_key] = max(0, surf_counts.get(prev_key, 0) - 1)
+                surf_counts["non_elementary"] = surf_counts.get("non_elementary", 0) + 1
+            else:
+                fmeta["is_non_elementary"] = False
             fmeta["is_fallback"] = is_fallback_face
             fmeta["source_region_id"] = matched_reg.get("region_id")
             fmeta["stage1_kind"] = s1_kind_m
             fmeta["stage1_passes"] = list(matched_reg.get("stage1_passes") or [])
             fmeta["stage2_passes"] = list(matched_reg.get("stage2_passes") or [])
             fmeta["demotion_reason"] = dem_r
+
+    # Sync per-triangle face_types codes with reclassified non-elementary faces (code 8)
+    non_elem_fids = {int(fm["face_id"]) for fm in brep_faces_meta if fm.get("code") == 8}
+    if non_elem_fids:
+        for tri_i, fid_i in enumerate(all_face_ids):
+            if fid_i in non_elem_fids:
+                all_ft[tri_i] = 8
 
     # Extract TRUE STEP B-Rep topological edges + compact interactive picking polylines
     ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
@@ -759,6 +787,7 @@ def inspect_step_with_occt(
             "forbidden_splines": splines,
             "faces": total_faces,
             "retained_triangles": retained_tris,
+            "non_elementary_triangles": int(surf_counts.get("non_elementary", 0)),
             "fallback_face_count": fallback_faces_count,
             "torus_count": surf_counts["torus"],
             "curved_faces": curved,

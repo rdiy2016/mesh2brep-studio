@@ -31,6 +31,7 @@ const KIND_COLOR: Record<string, string> = {
   torus: "#a78bfa",
   retained: "#f43f5e",
   retained_facet: "#f43f5e",
+  non_elementary: "#f97316",
   bspline: "#fbbf24",
   other: "#cbd5e1",
 };
@@ -377,6 +378,7 @@ export const FactGraphView: React.FC<Props> = ({ part, nodes, onRefresh, onSelec
               ) : (
                 <>
                   <option value="bspline">B样条自由面 BSpline</option>
+                  <option value="non_elementary">🟠 非初等原网格（未重建）</option>
                   <option value="retained">残余三角面 (3边)</option>
                   <option value="demoted">⚠️ 仅看回退/降级面 ({demotedCount})</option>
                   <option value="retained_src">🔴 仅看回退或非初等来源面</option>

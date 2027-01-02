@@ -202,4 +202,5 @@ SURFACE_TYPES = {
     5: {"key": "retained", "label": "Retained Tri / 残余三角", "rgb": (244, 63, 94), "hex": "#f43f5e"},
     6: {"key": "bspline", "label": "Spline (Forbidden) / 样条", "rgb": (251, 191, 36), "hex": "#fbbf24"},
     7: {"key": "other", "label": "Other / 其他", "rgb": (148, 163, 184), "hex": "#cbd5e1"},
+    8: {"key": "non_elementary", "label": "Non-Elementary Mesh / 非初等原网格（未重建）", "rgb": (249, 115, 22), "hex": "#f97316"},
 }

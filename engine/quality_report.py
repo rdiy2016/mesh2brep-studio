@@ -31,6 +31,7 @@ SURFACE_CN = {
     "sphere": "球面 Sphere",
     "torus": "环面 Torus",
     "bspline": "B样条自由面 BSpline",
+    "non_elementary": "非初等原网格（未重建）Non-Elem",
     "retained": "残余三角面 Retained",
     "other": "其他曲面 Other",
 }

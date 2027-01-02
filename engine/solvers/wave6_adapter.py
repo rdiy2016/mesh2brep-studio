@@ -65,18 +65,31 @@ def _map_wave6_face_labels(seg: Any, stl_path: Path) -> tuple[list[int], list[in
     """Map Wave 6.2 region labels & region IDs cleanly onto source STL triangle ordering."""
     verts, _ = read_stl_triangles(stl_path)
     n_raw = len(verts) // 3
-    kind_by_id = {int(r.region_id): str(r.kind).lower() for r in seg.regions}
+    code_by_id: dict[int, int] = {}
+    for r in seg.regions:
+        k = str(r.kind).lower()
+        p_r = r.params or {}
+        if k in ("retained", "retained_facet", "unfitted") and (
+            p_r.get("is_helical_thread") or p_r.get("non_elementary")
+        ):
+            code_by_id[int(r.region_id)] = 8
+        else:
+            code_by_id[int(r.region_id)] = KIND_TO_CODE.get(k, 5)
 
     fids = np.asarray(seg.face_region_ids, dtype=np.int32)
-    clean_labels = np.array([KIND_TO_CODE.get(kind_by_id.get(int(rid), "retained"), 5) for rid in fids], dtype=np.int32)
+    clean_labels = np.array([code_by_id.get(int(rid), 5) for rid in fids], dtype=np.int32)
 
     prim_counts: dict[str, int] = {}
     for r in seg.regions:
         k = str(r.kind).lower()
-        key = "retained" if k in ("retained", "retained_facet", "unfitted") else (k if k in KIND_TO_CODE else "retained")
+        p_r = r.params or {}
+        if k in ("retained", "retained_facet", "unfitted"):
+            key = "non_elementary" if (p_r.get("is_helical_thread") or p_r.get("non_elementary")) else "retained"
+        else:
+            key = k if k in KIND_TO_CODE else "retained"
         prim_counts[key] = prim_counts.get(key, 0) + len(r.face_indices)
 
-    ret_tris = int(np.sum(clean_labels == 5))
+    ret_tris = int(np.sum((clean_labels == 5) | (clean_labels == 8)))
     if len(clean_labels) == n_raw:
         return clean_labels.tolist(), fids.tolist(), prim_counts, ret_tris
 
@@ -549,13 +562,17 @@ class Wave6Builder:
                     f"区域 R#{rid} ({kind}) 发生局部回退（剥离 {p_cnt}/{rm['face_count']} 片三角为平面碎面）：{peel_reason}"
                 )
             elif kind == "retained_facet":
-                if allow_bspline and "pass_freeform_bspline_fit" in active_w6_passes:
+                is_ne_reg = bool((rm.get("params") or {}).get("is_helical_thread") or (rm.get("params") or {}).get("non_elementary"))
+                is_hel_reg = bool((rm.get("params") or {}).get("is_helical_thread"))
+                if allow_bspline and not is_hel_reg and "pass_freeform_bspline_fit" in active_w6_passes:
                     s2_ops.append("pass_freeform_bspline_fit")
+                elif is_ne_reg:
+                    s2_ops.append("non_elementary_mesh_preserved")
                 else:
                     s2_ops.append("retained_facet_subdivide")
-                for pn in active_w6_passes:
-                    if any(k in pn.lower() for k in ("planar", "island", "rim", "circle_plane")):
-                        s2_ops.append(pn)
+                    for pn in active_w6_passes:
+                        if any(k in pn.lower() for k in ("planar", "island", "rim", "circle_plane")):
+                            s2_ops.append(pn)
             else:
                 for pn in active_w6_passes:
                     if kind == "torus" and "torus" in pn.lower():
@@ -564,6 +581,7 @@ class Wave6Builder:
                         s2_ops.append(pn)
             if rid in unified_ids:
                 s2_ops.append("pass_periodic_surface_unify")
+            rm_p = rm.get("params") or {}
             region_operator_map[str(rid)] = {
                 "region_id": rid,
                 "stage1_kind": kind,
@@ -572,6 +590,8 @@ class Wave6Builder:
                 "demotion_reason": _humanize_fallback_reason(str(demotion_reasons.get(str(rid), demotion_reasons.get(rid, "")))) if rid in demoted_set else "",
                 "peel_reason": peel_reason,
                 "peeled_triangles": int(peel_info.get("peeled_triangles", 0)) if peel_info else 0,
+                "is_non_elementary": bool(kind == "retained_facet" and (rm_p.get("is_helical_thread") or rm_p.get("non_elementary"))),
+                "is_helical_thread": bool(rm_p.get("is_helical_thread")),
                 "centroid": rm["centroid"],
                 "area_mm2": rm["area_mm2"],
                 "params": rm["params"],
