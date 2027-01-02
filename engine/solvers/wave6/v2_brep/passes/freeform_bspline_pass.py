@@ -798,11 +798,65 @@ def _clamped_axis(sites):
     return np.convolve(full[1:-1], np.ones(3) / 3., mode="valid"), knots, mults
 
 
+def _cubic_bspline_basis_sparse(
+    x: np.ndarray,
+    knots: np.ndarray,
+    deriv: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact (col_idx, vals) of shape (N, 4) for clamped cubic B-spline basis or 1st deriv."""
+    x_c = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
+    n_ctrl = len(knots) - 4
+    k = np.clip(np.searchsorted(knots, x_c, side="right") - 1, 3, n_ctrl - 1)
+    n = len(x_c)
+    b = np.zeros((n, 4), dtype=np.float64)
+    b[:, 0] = 1.0
+    for p in (1, 2, 3):
+        if deriv == 1 and p == 3:
+            d = np.zeros((n, 4), dtype=np.float64)
+            for j in range(3):
+                den = knots[k - 2 + j + 3] - knots[k - 2 + j]
+                term = np.where(den > 0.0, 3.0 * b[:, j] / den, 0.0)
+                d[:, j] -= term
+                d[:, j + 1] += term
+            return k[:, None] + np.arange(-3, 1)[None, :], d
+        nb = np.zeros((n, p + 1), dtype=np.float64)
+        for j in range(p):
+            left = knots[k - p + 1 + j]
+            right = knots[k + 1 + j]
+            den = right - left
+            w = np.where(den > 0.0, (x_c - left) / den, 0.0)
+            nb[:, j] += b[:, j] * (1.0 - w)
+            nb[:, j + 1] += b[:, j] * w
+        b[:, :p + 1] = nb
+    return k[:, None] + np.arange(-3, 1)[None, :], b
+
+
+def _tensor_cubic_design_csr(u: np.ndarray, v: np.ndarray, ku: np.ndarray, kv: np.ndarray):
+    """Build exact sparse CSR design matrix with only the 16 non-zero cubic entries per row."""
+    from scipy.sparse import csr_matrix
+
+    su, sv = len(ku) - 4, len(kv) - 4
+    cu, vu = _cubic_bspline_basis_sparse(u, ku, 0)
+    cv, vv = _cubic_bspline_basis_sparse(v, kv, 0)
+    cols = (cu[:, :, None] * sv + cv[:, None, :]).reshape(-1)
+    vals = (vu[:, :, None] * vv[:, None, :]).reshape(-1)
+    indptr = np.arange(0, (len(u) + 1) * 16, 16, dtype=np.int64)
+    return csr_matrix((vals, cols, indptr), shape=(len(u), su * sv))
+
+
 def _eval_tensor_bspline(sp_u, sp_v, u: np.ndarray, v: np.ndarray, coef_2d: np.ndarray) -> np.ndarray:
     """Evaluate a tensor-product B-spline surface at paired coordinates (u, v)."""
     bu = sp_u(np.clip(u, 0.0, 1.0))
     bv = sp_v(np.clip(v, 0.0, 1.0))
     return np.einsum("ni,ij,nj->n", bu, coef_2d, bv)
+
+
+def _eval_tensor_bspline_fast(
+    cu: np.ndarray, vu: np.ndarray, cv: np.ndarray, vv: np.ndarray, coef_2d: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a scalar cubic tensor-product B-spline using precomputed 4x4 local basis."""
+    c_loc = coef_2d[cu[:, :, None], cv[:, None, :]]
+    return np.einsum("ni,nij,nj->n", vu, c_loc, vv)
 
 
 def _fillet_patch_fit(
@@ -969,6 +1023,7 @@ def _fillet_patch_fit(
         if (nu, nv) not in candidates:
             candidates.append((nu, nv))
 
+    fast_ring = os.getenv("WAVE6_BSPLINE_RING_FAST_W23", "1") != "0"
     int_vert_idx = np.where(~is_bv)[0]
     for nu, nv in candidates:
         sites_u = np.linspace(0.0, 1.0, nu + 1)[1:-1]
@@ -988,10 +1043,16 @@ def _fillet_patch_fit(
         d2v = csr_matrix(sp_v.derivative(2).c[:sv - 2] * (sy * sy))
         bend = vstack([kron(d2u, eye(sv)), kron(eye(su), d2v), math.sqrt(2.0) * kron(d1u, d1v)]).tocsr()
         btb = bend.T @ bend
-        design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
+        if fast_ring:
+            design = _tensor_cubic_design_csr(all_u, all_v, ku, kv)
+        else:
+            design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
         w_mat = diags(weights)
         dtwd = design.T @ w_mat @ design
         dtwz = design.T @ (w_mat @ all_z)
+        bc_basis = None
+        src_basis = None
+        t_basis = None
         for lam in (1e-6, 3e-7):
             try:
                 coeffs = spsolve((dtwd + lam * btb).tocsc(), dtwz)
@@ -1006,21 +1067,43 @@ def _fillet_patch_fit(
                 continue
             coef_2d = coeffs.reshape(su, sv)
             # Dense arc-length boundary check
-            b_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, bcu, bcv, coef_2d) - bcz)
+            if fast_ring:
+                if bc_basis is None:
+                    bc_basis = (*_cubic_bspline_basis_sparse(bcu, ku, 0), *_cubic_bspline_basis_sparse(bcv, kv, 0))
+                b_err = np.abs(_eval_tensor_bspline_fast(*bc_basis, coef_2d) - bcz)
+            else:
+                b_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, bcu, bcv, coef_2d) - bcz)
             if float(b_err.max()) > bnd_budget:
                 continue
             # Stage-1 original vertex check
             if src_uvz is not None:
-                s_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, src_uvz[0], src_uvz[1], coef_2d) - src_uvz[2])
+                if fast_ring:
+                    if src_basis is None:
+                        src_basis = (*_cubic_bspline_basis_sparse(src_uvz[0], ku, 0), *_cubic_bspline_basis_sparse(src_uvz[1], kv, 0))
+                    s_err = np.abs(_eval_tensor_bspline_fast(*src_basis, coef_2d) - src_uvz[2])
+                else:
+                    s_err = np.abs(_eval_tensor_bspline(sp_u, sp_v, src_uvz[0], src_uvz[1], coef_2d) - src_uvz[2])
                 if float(s_err.max()) > max(int_budget, 0.70 * tol_mm):
                     continue
             # Exact centroid normal-angle check
-            dbu = sp_u.derivative(1)(tu)
-            bu_t = sp_u(tu)
-            dbv = sp_v.derivative(1)(tv)
-            bv_t = sp_v(tv)
-            du_c = np.einsum("ni,ij,nj->n", dbu, coef_2d, bv_t) / float(lengths[0])
-            dv_c = np.einsum("ni,ij,nj->n", bu_t, coef_2d, dbv) / float(lengths[1])
+            if fast_ring:
+                if t_basis is None:
+                    cu_t, vu_t = _cubic_bspline_basis_sparse(tu, ku, 0)
+                    _, vdu_t = _cubic_bspline_basis_sparse(tu, ku, 1)
+                    cv_t, vv_t = _cubic_bspline_basis_sparse(tv, kv, 0)
+                    _, vdv_t = _cubic_bspline_basis_sparse(tv, kv, 1)
+                    t_basis = (cu_t, vu_t, vdu_t, cv_t, vv_t, vdv_t)
+                cu_t, vu_t, vdu_t, cv_t, vv_t, vdv_t = t_basis
+                c_loc_t = coef_2d[cu_t[:, :, None], cv_t[:, None, :]]
+                du_c = np.einsum("ni,nij,nj->n", vdu_t, c_loc_t, vv_t) / float(lengths[0])
+                dv_c = np.einsum("ni,nij,nj->n", vu_t, c_loc_t, vdv_t) / float(lengths[1])
+            else:
+                dbu = sp_u.derivative(1)(tu)
+                bu_t = sp_u(tu)
+                dbv = sp_v.derivative(1)(tv)
+                bv_t = sp_v(tv)
+                du_c = np.einsum("ni,ij,nj->n", dbu, coef_2d, bv_t) / float(lengths[0])
+                dv_c = np.einsum("ni,ij,nj->n", bu_t, coef_2d, dbv) / float(lengths[1])
             n_s = np.column_stack((-du_c, -dv_c, np.ones_like(du_c)))
             n_s /= np.linalg.norm(n_s, axis=1, keepdims=True)
             ang = np.degrees(np.arccos(np.clip(np.sum(n_s * n_loc, axis=1), -1.0, 1.0)))
@@ -1211,6 +1294,233 @@ def _eval_cyl_bspline_poles(
     return np.einsum("ni,ijk,nj->nk", bu, poles_3d, bv)
 
 
+def _eval_cyl_bspline_poles_fast(
+    cu: np.ndarray, vu: np.ndarray, cv: np.ndarray, vv: np.ndarray, poles_3d: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a 3D cubic tensor-product B-spline using precomputed 4x4 local basis."""
+    p_loc = poles_3d[cu[:, :, None], cv[:, None, :]]
+    return np.einsum("ni,nijk,nj->nk", vu, p_loc, vv)
+
+
+def _detect_intrinsic_sharp_ridge(
+    r_keys: list[tuple[int, int]],
+    r_n0: np.ndarray,
+    r_n1: np.ndarray,
+    *,
+    dihedral_deg: float = 20.0,
+    min_verts: int = 8,
+) -> set[int]:
+    """Return vertices belonging to any connected internal mesh ridge > dihedral_deg.
+
+    By the spherical triangle inequality, for any C1 surface S evaluated at an
+    internal edge midpoint with adjacent triangle normals (n0, n1),
+    max(angle(n_S, n0), angle(n_S, n1)) >= 0.5 * angle(n0, n1).
+    Hence a connected >= min_verts ridge with dihedral > 20 deg is mathematically
+    guaranteed to violate am_r <= 10 deg for every C1 B-spline grid and penalty.
+    """
+    if not r_keys:
+        return set()
+    cos_thresh = math.cos(math.radians(dihedral_deg))
+    hot_idx = np.where(np.sum(r_n0 * r_n1, axis=1) < cos_thresh)[0]
+    if len(hot_idx) < min_verts - 1:
+        return set()
+    hot_adj: dict[int, list[int]] = defaultdict(list)
+    for hi in hot_idx:
+        hu, hw = r_keys[int(hi)]
+        hot_adj[hu].append(hw)
+        hot_adj[hw].append(hu)
+    vis: set[int] = set()
+    ridge_verts: set[int] = set()
+    for hs in hot_adj:
+        if hs in vis:
+            continue
+        q_r = deque([hs])
+        vis.add(hs)
+        comp_v: list[int] = []
+        while q_r:
+            hx = q_r.popleft()
+            comp_v.append(hx)
+            for hn in hot_adj[hx]:
+                if hn not in vis:
+                    vis.add(hn)
+                    q_r.append(hn)
+        if len(comp_v) >= min_verts:
+            ridge_verts.update(comp_v)
+    return ridge_verts
+
+
+def _split_ring_ridge_tris(
+    comp_tris: list[tuple[int, int, int]],
+    n_tri: np.ndarray,
+    *,
+    dihedral_deg: float = 20.0,
+    min_verts: int = 8,
+) -> list[list[int]]:
+    """Split a ring sector cleanly along a connected sharp internal ridge."""
+    cos_t = math.cos(math.radians(dihedral_deg))
+    owners: dict[tuple[int, int], list[int]] = defaultdict(list)
+    dir_owner: dict[tuple[int, int], int] = {}
+    for ti, (a, b, c) in enumerate(comp_tris):
+        for u_e, w_e in ((a, b), (b, c), (c, a)):
+            owners[(u_e, w_e) if u_e < w_e else (w_e, u_e)].append(ti)
+            dir_owner[(u_e, w_e)] = ti
+    hot_edges: set[tuple[int, int]] = set()
+    hot_adj: dict[int, list[int]] = defaultdict(list)
+    for ek, ow in owners.items():
+        if len(ow) == 2 and float(n_tri[ow[0]] @ n_tri[ow[1]]) < cos_t:
+            hot_edges.add(ek)
+            hot_adj[ek[0]].append(ek[1])
+            hot_adj[ek[1]].append(ek[0])
+    if len(hot_edges) < min_verts - 1:
+        return []
+    vis: set[int] = set()
+    best_v: list[int] = []
+    for s in hot_adj:
+        if s in vis:
+            continue
+        q = deque([s])
+        vis.add(s)
+        cv: list[int] = []
+        while q:
+            x = q.popleft()
+            cv.append(x)
+            for y in hot_adj[x]:
+                if y not in vis:
+                    vis.add(y)
+                    q.append(y)
+        if len(cv) > len(best_v):
+            best_v = cv
+    if len(best_v) < min_verts:
+        return []
+    vset = set(best_v)
+    ridge_set = {ek for ek in hot_edges if ek[0] in vset and ek[1] in vset}
+    ends = [v for v in best_v if sum(1 for y in hot_adj[v] if y in vset) == 1]
+    start = ends[0] if ends else best_v[0]
+    side: dict[int, int] = {}
+    visited_e: set[tuple[int, int]] = set()
+    prev = None
+    cur = start
+    while True:
+        nxts = [
+            y for y in hot_adj[cur]
+            if y in vset and y != prev and (min(cur, y), max(cur, y)) not in visited_e
+        ]
+        if not nxts:
+            break
+        nxt = nxts[0]
+        visited_e.add((min(cur, nxt), max(cur, nxt)))
+        t_left = dir_owner.get((cur, nxt))
+        t_right = dir_owner.get((nxt, cur))
+        if t_left is not None and t_right is not None:
+            side[t_left] = 0
+            side[t_right] = 1
+        prev, cur = cur, nxt
+    if not side:
+        return []
+    adj_t: list[list[int]] = [[] for _ in range(len(comp_tris))]
+    for ek, ow in owners.items():
+        if len(ow) == 2 and ek not in ridge_set:
+            adj_t[ow[0]].append(ow[1])
+            adj_t[ow[1]].append(ow[0])
+    q_t = deque(side.keys())
+    while q_t:
+        x = q_t.popleft()
+        for nb in adj_t[x]:
+            if nb not in side:
+                side[nb] = side[x]
+                q_t.append(nb)
+    sectors: list[list[int]] = []
+    vis_t = [False] * len(comp_tris)
+    for s in range(len(comp_tris)):
+        if vis_t[s] or s not in side:
+            continue
+        ss = side[s]
+        q_c = deque([s])
+        vis_t[s] = True
+        grp: list[int] = []
+        while q_c:
+            x = q_c.popleft()
+            grp.append(x)
+            for nb in adj_t[x]:
+                if not vis_t[nb] and side.get(nb) == ss:
+                    vis_t[nb] = True
+                    q_c.append(nb)
+        if len(grp) >= 24:
+            sectors.append(grp)
+    return sectors if len(sectors) >= 2 or (len(sectors) == 1 and len(sectors[0]) < len(comp_tris)) else []
+
+
+def _split_ring_z_tris(
+    comp_tris: list[tuple[int, int, int]],
+    all_vpos_fn,
+    cen: np.ndarray,
+    ax: np.ndarray,
+) -> list[list[int]]:
+    """Split a ring sector into connected halves along axial z = median(z)."""
+    vids, loc = np.unique(np.asarray(comp_tris, dtype=np.int64), return_inverse=True)
+    loc = loc.reshape(-1, 3)
+    pts = np.asarray([all_vpos_fn(int(vid)) for vid in vids], dtype=np.float64)
+    z_v = (pts - cen) @ ax
+    z_tri = z_v[loc].mean(axis=1)
+    med = float(np.median(z_tri))
+    tri_side = np.where(z_tri <= med, 0, 1)
+    if np.all(tri_side == 0) or np.all(tri_side == 1):
+        return []
+    owners: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ti, (a, b, c) in enumerate(comp_tris):
+        for u_e, w_e in ((a, b), (b, c), (c, a)):
+            owners[(u_e, w_e) if u_e < w_e else (w_e, u_e)].append(ti)
+    adj_t: list[list[int]] = [[] for _ in range(len(comp_tris))]
+    for ow in owners.values():
+        if len(ow) == 2:
+            adj_t[ow[0]].append(ow[1])
+            adj_t[ow[1]].append(ow[0])
+    sectors: list[list[int]] = []
+    vis = [False] * len(comp_tris)
+    for s in range(len(comp_tris)):
+        if vis[s]:
+            continue
+        side_s = int(tri_side[s])
+        q_bfs = deque([s])
+        vis[s] = True
+        grp: list[int] = []
+        while q_bfs:
+            x = q_bfs.popleft()
+            grp.append(x)
+            for nb in adj_t[x]:
+                if not vis[nb] and int(tri_side[nb]) == side_s:
+                    vis[nb] = True
+                    q_bfs.append(nb)
+        if len(grp) >= 24:
+            sectors.append(grp)
+    return sectors if len(sectors) >= 2 else []
+
+
+def _is_non_elementary_ring(
+    comp_tris: list[tuple[int, int, int]],
+    all_vpos_fn,
+    cen: np.ndarray,
+    ax: np.ndarray,
+    u_ax: np.ndarray,
+    v_ax: np.ndarray,
+    tol_mm: float,
+) -> bool:
+    """Return True iff the sector deviates from any pure cylinder/cone r = a + b*z."""
+    vids = sorted({v for tri in comp_tris for v in tri})
+    if len(vids) < 12:
+        return False
+    pts = np.asarray([all_vpos_fn(v) for v in vids], dtype=np.float64)
+    q = pts - cen
+    z = q @ ax
+    r = np.hypot(q @ u_ax, q @ v_ax)
+    mat = np.column_stack((np.ones_like(z), z))
+    try:
+        coef, *_ = np.linalg.lstsq(mat, r, rcond=None)
+    except np.linalg.LinAlgError:
+        return False
+    return float(np.max(np.abs(mat @ coef - r))) > 1.5 * tol_mm
+
+
 def _ring_fillet_fit(
     all_vpos_fn,
     source_verts: np.ndarray | None,
@@ -1269,6 +1579,31 @@ def _ring_fillet_fit(
     if np.any(ln <= 1e-12):
         return None
     n_tri = cr / ln[:, None]
+
+    fast_ring = os.getenv("WAVE6_BSPLINE_RING_FAST_W23", "1") != "0"
+
+    # Precompute internal edges ONCE (used for exact intrinsic sharp-ridge early exit
+    # BEFORE any boundary/interior sampling or spline grid sweep, AND for the C2 ridge check).
+    edge_owners_r: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ti_r, (ta, tb, tc_i) in enumerate(comp_tris):
+        for eu_i, ew_i in ((ta, tb), (tb, tc_i), (tc_i, ta)):
+            edge_owners_r[(eu_i, ew_i) if eu_i < ew_i else (ew_i, eu_i)].append(ti_r)
+    vid_to_loc_r = {int(vid_r): li_r for li_r, vid_r in enumerate(vids.tolist())}
+    r_keys: list[tuple[int, int]] = []
+    r_mids_list: list[np.ndarray] = []
+    r_n0_list: list[np.ndarray] = []
+    r_n1_list: list[np.ndarray] = []
+    for ek_r, ow_r in edge_owners_r.items():
+        if len(ow_r) == 2 and ek_r[0] in vid_to_loc_r and ek_r[1] in vid_to_loc_r:
+            r_keys.append(ek_r)
+            r_mids_list.append(0.5 * (pts[vid_to_loc_r[ek_r[0]]] + pts[vid_to_loc_r[ek_r[1]]]))
+            r_n0_list.append(n_tri[ow_r[0]])
+            r_n1_list.append(n_tri[ow_r[1]])
+    r_n0_arr = np.asarray(r_n0_list, dtype=np.float64) if r_mids_list else np.empty((0, 3), dtype=np.float64)
+    r_n1_arr = np.asarray(r_n1_list, dtype=np.float64) if r_mids_list else np.empty((0, 3), dtype=np.float64)
+    if fast_ring and r_keys:
+        if _detect_intrinsic_sharp_ridge(r_keys, r_n0_arr, r_n1_arr, dihedral_deg=20.0, min_verts=8):
+            return None
 
     # Unwrap theta cleanly across the largest angular gap in the patch
     q_all = all_pts - cen
@@ -1341,16 +1676,37 @@ def _ring_fillet_fit(
     elens = np.linalg.norm(p1b - p0b, axis=1)
     b_fit_list: list[np.ndarray] = []
     b_chk_list: list[np.ndarray] = []
-    for p0, p1, el in zip(p0b, p1b, elens):
-        nf = max(1, min(32, int(math.ceil(float(el) / b_step))))
-        if nf > 1:
-            t_f = np.linspace(0.0, 1.0, nf + 1)[1:-1]
-            b_fit_list.append(p0[None] * (1.0 - t_f)[:, None] + p1[None] * t_f[:, None])
-        else:
-            b_fit_list.append((0.5 * (p0 + p1))[None])
-        nc = max(8, min(64, nf * 2))
-        t_c = np.linspace(0.0, 1.0, nc + 1)[1:-1]
-        b_chk_list.append(p0[None] * (1.0 - t_c)[:, None] + p1[None] * t_c[:, None])
+    if fast_ring:
+        nfs = np.clip(np.ceil(elens / b_step).astype(np.int64), 1, 32)
+        for nf_val in np.unique(nfs):
+            m_nf = nfs == nf_val
+            p0_m, p1_m = p0b[m_nf], p1b[m_nf]
+            nf_i = int(nf_val)
+            if nf_i > 1:
+                t_f = np.linspace(0.0, 1.0, nf_i + 1)[1:-1]
+                b_fit_list.append(
+                    (p0_m[:, None, :] * (1.0 - t_f)[None, :, None]
+                     + p1_m[:, None, :] * t_f[None, :, None]).reshape(-1, 3)
+                )
+            else:
+                b_fit_list.append(0.5 * (p0_m + p1_m))
+            nc_i = max(8, min(64, nf_i * 2))
+            t_c = np.linspace(0.0, 1.0, nc_i + 1)[1:-1]
+            b_chk_list.append(
+                (p0_m[:, None, :] * (1.0 - t_c)[None, :, None]
+                 + p1_m[:, None, :] * t_c[None, :, None]).reshape(-1, 3)
+            )
+    else:
+        for p0, p1, el in zip(p0b, p1b, elens):
+            nf = max(1, min(32, int(math.ceil(float(el) / b_step))))
+            if nf > 1:
+                t_f = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+                b_fit_list.append(p0[None] * (1.0 - t_f)[:, None] + p1[None] * t_f[:, None])
+            else:
+                b_fit_list.append((0.5 * (p0 + p1))[None])
+            nc = max(8, min(64, nf * 2))
+            t_c = np.linspace(0.0, 1.0, nc + 1)[1:-1]
+            b_chk_list.append(p0[None] * (1.0 - t_c)[:, None] + p1[None] * t_c[:, None])
     b_fit_pts = np.vstack(b_fit_list)
     b_chk_pts = np.vstack(b_chk_list)
 
@@ -1358,10 +1714,22 @@ def _ring_fillet_fit(
     for p0, p1 in ((a, b), (b, c), (c, a)):
         int_extra_list.append(0.5 * (p0 + p1))
         el = np.linalg.norm(p1 - p0, axis=1)
-        for li in np.where(el > 4.0 * b_step)[0]:
-            nf = min(16, int(math.ceil(float(el[li]) / (2.0 * b_step))))
-            tf = np.linspace(0.0, 1.0, nf + 1)[1:-1]
-            int_extra_list.append(p0[li][None] * (1.0 - tf)[:, None] + p1[li][None] * tf[:, None])
+        long_idx = np.where(el > 4.0 * b_step)[0]
+        if len(long_idx):
+            if fast_ring:
+                nfs_i = np.clip(np.ceil(el[long_idx] / (2.0 * b_step)).astype(np.int64), 2, 16)
+                for nf_val in np.unique(nfs_i):
+                    sel = long_idx[nfs_i == nf_val]
+                    tf = np.linspace(0.0, 1.0, int(nf_val) + 1)[1:-1]
+                    int_extra_list.append(
+                        (p0[sel, None, :] * (1.0 - tf)[None, :, None]
+                         + p1[sel, None, :] * tf[None, :, None]).reshape(-1, 3)
+                    )
+            else:
+                for li in long_idx:
+                    nf = min(16, int(math.ceil(float(el[li]) / (2.0 * b_step))))
+                    tf = np.linspace(0.0, 1.0, nf + 1)[1:-1]
+                    int_extra_list.append(p0[li][None] * (1.0 - tf)[:, None] + p1[li][None] * tf[:, None])
     int_extra_pts = np.vstack(int_extra_list)
 
     is_bv = np.asarray([int(vid) in bnd_vids_set for vid in all_vids], dtype=bool)
@@ -1410,6 +1778,10 @@ def _ring_fillet_fit(
         if cand not in candidates:
             candidates.append(cand)
 
+    mu_r = mv_r = None
+    if r_mids_list:
+        mu_r, mv_r, _ = _to_uvz(np.asarray(r_mids_list, dtype=np.float64))
+
     int_vert_idx = np.where(~is_bv)[0]
     for nu, nv in candidates:
         sites_u = np.linspace(0.0, 1.0, nu + 1)[1:-1]
@@ -1429,7 +1801,10 @@ def _ring_fillet_fit(
         d2v = csr_matrix(sp_v.derivative(2).c[:sv - 2] * (sy * sy))
         bend = vstack([kron(d2u, eye(sv)), kron(eye(su), d2v), math.sqrt(2.0) * kron(d1u, d1v)]).tocsr()
         btb = bend.T @ bend
-        design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
+        if fast_ring:
+            design = _tensor_cubic_design_csr(all_u, all_v, ku, kv)
+        else:
+            design = csr_matrix((sp_u(all_u)[:, :, None] * sp_v(all_v)[:, None, :]).reshape(len(all_u), -1))
         w_mat = diags(weights)
         dtwd = design.T @ w_mat @ design
         dtwr = design.T @ (w_mat @ all_r)
@@ -1443,6 +1818,11 @@ def _ring_fillet_fit(
         cos_g = np.cos(th_g)
         sin_g = np.sin(th_g)
         rad_g = cos_g[:, None] * u_ax[None, :] + sin_g[:, None] * v_ax[None, :]
+
+        bc_basis = None
+        src_basis = None
+        t_basis = None
+        r_basis = None
 
         for lam in (1e-6, 1e-7, 1e-8):
             try:
@@ -1469,24 +1849,49 @@ def _ring_fillet_fit(
                 continue
 
             # Verify the actual 3D Geom_BSplineSurface directly (not just scalar r)
-            fit_pred = _eval_cyl_bspline_poles(sp_u, sp_v, all_u, all_v, poles_3d)
+            if fast_ring:
+                fit_pred = design @ poles_3d.reshape(su * sv, 3)
+            else:
+                fit_pred = _eval_cyl_bspline_poles(sp_u, sp_v, all_u, all_v, poles_3d)
             d3 = np.linalg.norm(fit_pred - fit_pts_3d, axis=1)
             max_i = float(d3[~is_bnd].max()) if np.any(~is_bnd) else 0.0
             max_b = float(d3[is_bnd].max()) if np.any(is_bnd) else 0.0
             if max_i > int_budget or max_b > bnd_budget:
                 continue
 
-            bc_pred = _eval_cyl_bspline_poles(sp_u, sp_v, bcu, bcv, poles_3d)
+            if fast_ring:
+                if bc_basis is None:
+                    bc_basis = (*_cubic_bspline_basis_sparse(bcu, ku, 0), *_cubic_bspline_basis_sparse(bcv, kv, 0))
+                bc_pred = _eval_cyl_bspline_poles_fast(*bc_basis, poles_3d)
+            else:
+                bc_pred = _eval_cyl_bspline_poles(sp_u, sp_v, bcu, bcv, poles_3d)
             if float(np.linalg.norm(bc_pred - b_chk_pts, axis=1).max()) > bnd_budget:
                 continue
 
             if src_data is not None:
-                s_pred = _eval_cyl_bspline_poles(sp_u, sp_v, src_data[0], src_data[1], poles_3d)
+                if fast_ring:
+                    if src_basis is None:
+                        src_basis = (*_cubic_bspline_basis_sparse(src_data[0], ku, 0), *_cubic_bspline_basis_sparse(src_data[1], kv, 0))
+                    s_pred = _eval_cyl_bspline_poles_fast(*src_basis, poles_3d)
+                else:
+                    s_pred = _eval_cyl_bspline_poles(sp_u, sp_v, src_data[0], src_data[1], poles_3d)
                 if float(np.linalg.norm(s_pred - src_data[2], axis=1).max()) > max(int_budget, 0.70 * tol_mm):
                     continue
 
-            pu = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(tu), poles_3d, sp_v(tv))
-            pv = np.einsum("ni,ijk,nj->nk", sp_u(tu), poles_3d, sp_v.derivative(1)(tv))
+            if fast_ring:
+                if t_basis is None:
+                    cu_t, vu_t = _cubic_bspline_basis_sparse(tu, ku, 0)
+                    _, vdu_t = _cubic_bspline_basis_sparse(tu, ku, 1)
+                    cv_t, vv_t = _cubic_bspline_basis_sparse(tv, kv, 0)
+                    _, vdv_t = _cubic_bspline_basis_sparse(tv, kv, 1)
+                    t_basis = (cu_t, vu_t, vdu_t, cv_t, vv_t, vdv_t)
+                cu_t, vu_t, vdu_t, cv_t, vv_t, vdv_t = t_basis
+                p_loc_t = poles_3d[cu_t[:, :, None], cv_t[:, None, :]]
+                pu = np.einsum("ni,nijk,nj->nk", vdu_t, p_loc_t, vv_t)
+                pv = np.einsum("ni,nijk,nj->nk", vu_t, p_loc_t, vdv_t)
+            else:
+                pu = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(tu), poles_3d, sp_v(tv))
+                pv = np.einsum("ni,ijk,nj->nk", sp_u(tu), poles_3d, sp_v.derivative(1)(tv))
             n_s = np.cross(pu, pv)
             n_sl = np.linalg.norm(n_s, axis=1)
             if np.any(n_sl <= 1e-12):
@@ -1498,33 +1903,29 @@ def _ring_fillet_fit(
 
             # Reject continuous internal sharp ridges (e.g. an unsplit 20-25 deg cone-cylinder
             # seam that a dense C2 spline could otherwise bevel inside tolerance).
-            edge_owners: dict[tuple[int, int], list[int]] = defaultdict(list)
-            for ti_r, (ta, tb, tc_i) in enumerate(comp_tris):
-                for eu_i, ew_i in ((ta, tb), (tb, tc_i), (tc_i, ta)):
-                    edge_owners[(eu_i, ew_i) if eu_i < ew_i else (ew_i, eu_i)].append(ti_r)
-            vid_to_loc = {int(vid_r): li_r for li_r, vid_r in enumerate(vids.tolist())}
-            r_keys: list[tuple[int, int]] = []
-            r_mids: list[np.ndarray] = []
-            r_n0: list[np.ndarray] = []
-            r_n1: list[np.ndarray] = []
-            for ek_r, ow_r in edge_owners.items():
-                if len(ow_r) == 2 and ek_r[0] in vid_to_loc and ek_r[1] in vid_to_loc:
-                    r_keys.append(ek_r)
-                    r_mids.append(0.5 * (pts[vid_to_loc[ek_r[0]]] + pts[vid_to_loc[ek_r[1]]]))
-                    r_n0.append(n_tri[ow_r[0]])
-                    r_n1.append(n_tri[ow_r[1]])
-            if r_mids:
-                mu_r, mv_r, _ = _to_uvz(np.asarray(r_mids, dtype=np.float64))
-                pu_r = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(mu_r), poles_3d, sp_v(mv_r))
-                pv_r = np.einsum("ni,ijk,nj->nk", sp_u(mu_r), poles_3d, sp_v.derivative(1)(mv_r))
+            if r_mids_list:
+                if fast_ring:
+                    if r_basis is None:
+                        cu_r, vu_r = _cubic_bspline_basis_sparse(mu_r, ku, 0)
+                        _, vdu_r = _cubic_bspline_basis_sparse(mu_r, ku, 1)
+                        cv_r, vv_r = _cubic_bspline_basis_sparse(mv_r, kv, 0)
+                        _, vdv_r = _cubic_bspline_basis_sparse(mv_r, kv, 1)
+                        r_basis = (cu_r, vu_r, vdu_r, cv_r, vv_r, vdv_r)
+                    cu_r, vu_r, vdu_r, cv_r, vv_r, vdv_r = r_basis
+                    p_loc_r = poles_3d[cu_r[:, :, None], cv_r[:, None, :]]
+                    pu_r = np.einsum("ni,nijk,nj->nk", vdu_r, p_loc_r, vv_r)
+                    pv_r = np.einsum("ni,nijk,nj->nk", vu_r, p_loc_r, vdv_r)
+                else:
+                    pu_r = np.einsum("ni,ijk,nj->nk", sp_u.derivative(1)(mu_r), poles_3d, sp_v(mv_r))
+                    pv_r = np.einsum("ni,ijk,nj->nk", sp_u(mu_r), poles_3d, sp_v.derivative(1)(mv_r))
                 ns_r = np.cross(pu_r, pv_r)
                 ns_rl = np.linalg.norm(ns_r, axis=1)
                 if np.any(ns_rl <= 1e-12):
                     continue
                 ns_r /= ns_rl[:, None]
                 am_r = np.maximum(
-                    np.degrees(np.arccos(np.clip(np.sum(ns_r * np.asarray(r_n0), axis=1), -1.0, 1.0))),
-                    np.degrees(np.arccos(np.clip(np.sum(ns_r * np.asarray(r_n1), axis=1), -1.0, 1.0))),
+                    np.degrees(np.arccos(np.clip(np.sum(ns_r * r_n0_arr, axis=1), -1.0, 1.0))),
+                    np.degrees(np.arccos(np.clip(np.sum(ns_r * r_n1_arr, axis=1), -1.0, 1.0))),
                 )
                 hot_adj: dict[int, list[int]] = defaultdict(list)
                 for hi_r in np.where(am_r > 10.0)[0]:
@@ -1997,6 +2398,7 @@ class FreeformBSplinePass:
         saddle = os.getenv("WAVE6_BSPLINE_SADDLE_FIT", "1") != "0"
         fillet_patch = os.getenv("WAVE6_BSPLINE_FILLET_PATCH", "1") != "0"
         ring_fillet = os.getenv("WAVE6_BSPLINE_RING_FILLET", "1") != "0"
+        ring_ridge_split = os.getenv("WAVE6_BSPLINE_RING_RIDGE_SPLIT_W23", "1") != "0"
         ring_faces = 0
         pinched = []
         get_vertex = ctx.helpers["get_vertex"]
@@ -2042,22 +2444,39 @@ class FreeformBSplinePass:
 
         # Compute per-triangle normals & areas using exact current vertex positions
         n_pool = len(pool)
-        tri_nrm = np.zeros((n_pool, 3), dtype=np.float64)
-        tri_area = np.zeros(n_pool, dtype=np.float64)
-        tri_cent = np.zeros((n_pool, 3), dtype=np.float64)
         edge_to_pool: dict[tuple[int, int], list[int]] = defaultdict(list)
-
-        for pi, (_, _, (a, b, c)) in enumerate(pool):
-            pa, pb, pc = _vpos(a), _vpos(b), _vpos(c)
-            cr = np.cross(pb - pa, pc - pa)
-            ln = float(np.linalg.norm(cr))
-            if ln > 1e-12:
-                tri_nrm[pi] = cr / ln
-                tri_area[pi] = 0.5 * ln
-            tri_cent[pi] = (pa + pb + pc) / 3.0
-            for u, v in ((a, b), (b, c), (c, a)):
-                ek = (u, v) if u < v else (v, u)
-                edge_to_pool[ek].append(pi)
+        if os.getenv("WAVE6_BSPLINE_RING_FAST_W23", "1") != "0":
+            pool_tris_arr = np.asarray([t for _, _, t in pool], dtype=np.int64)
+            u_vids, inv_loc = np.unique(pool_tris_arr, return_inverse=True)
+            inv_loc = inv_loc.reshape(-1, 3)
+            u_pts = np.asarray([_vpos(int(v)) for v in u_vids], dtype=np.float64)
+            pa_all, pb_all, pc_all = u_pts[inv_loc].transpose(1, 0, 2)
+            cr_all = np.cross(pb_all - pa_all, pc_all - pa_all)
+            ln_all = np.linalg.norm(cr_all, axis=1)
+            valid_ln = ln_all > 1e-12
+            tri_nrm = np.zeros((n_pool, 3), dtype=np.float64)
+            tri_nrm[valid_ln] = cr_all[valid_ln] / ln_all[valid_ln, None]
+            tri_area = np.where(valid_ln, 0.5 * ln_all, 0.0)
+            tri_cent = (pa_all + pb_all + pc_all) / 3.0
+            for pi, (_, _, (a, b, c)) in enumerate(pool):
+                edge_to_pool[(a, b) if a < b else (b, a)].append(pi)
+                edge_to_pool[(b, c) if b < c else (c, b)].append(pi)
+                edge_to_pool[(c, a) if c < a else (a, c)].append(pi)
+        else:
+            tri_nrm = np.zeros((n_pool, 3), dtype=np.float64)
+            tri_area = np.zeros(n_pool, dtype=np.float64)
+            tri_cent = np.zeros((n_pool, 3), dtype=np.float64)
+            for pi, (_, _, (a, b, c)) in enumerate(pool):
+                pa, pb, pc = _vpos(a), _vpos(b), _vpos(c)
+                cr = np.cross(pb - pa, pc - pa)
+                ln = float(np.linalg.norm(cr))
+                if ln > 1e-12:
+                    tri_nrm[pi] = cr / ln
+                    tri_area[pi] = 0.5 * ln
+                tri_cent[pi] = (pa + pb + pc) / 3.0
+                for u, v in ((a, b), (b, c), (c, a)):
+                    ek = (u, v) if u < v else (v, u)
+                    edge_to_pool[ek].append(pi)
 
         # 2. Smooth connected components (dihedral < 26 deg, respecting sharp & analytic boundaries)
         cos_smooth = math.cos(math.radians(26.0))
@@ -2286,14 +2705,37 @@ class FreeformBSplinePass:
                     ring_faces += applied_faces - prev
                 return ok
 
+            def _try_non_elem_children(sec_ids: list[int], child_locals: list[list[int]]) -> bool:
+                ok_c = False
+                for sl in child_locals:
+                    sub_ids = [sec_ids[j] for j in sl]
+                    if len(sub_ids) < 24:
+                        continue
+                    sub_tris = [pool[pi][2] for pi in sub_ids]
+                    if not _is_non_elementary_ring(sub_tris, _vpos, cen, ax, u_ax, v_ax, tol_mm):
+                        continue
+                    if _fit_one_sector(sub_ids):
+                        ok_c = True
+                return ok_c
+
             def _fit_sector_recursive(sec_ids: list[int], depth: int) -> bool:
                 if _fit_one_sector(sec_ids):
                     return True
-                if depth >= 2 or len(sec_ids) < 60:
+                max_depth = 3 if ring_ridge_split else 2
+                if len(sec_ids) < 60:
                     return False
                 sec_tris = [pool[pi][2] for pi in sec_ids]
                 if not _check_internal_plain(sec_tris):
                     return False
+                if os.getenv("WAVE6_BSPLINE_RING_FAST_W23", "1") != "0":
+                    # Short-circuit elementary cylinder-cone sharp-ridge joins (e.g. a full-span
+                    # ridge whose sides are purely linear r = a + b*z) without futile theta splits.
+                    r_early = _split_ring_ridge_tris(sec_tris, tri_nrm[sec_ids], dihedral_deg=20.0, min_verts=8)
+                    if r_early and not any(
+                        _is_non_elementary_ring([sec_tris[j] for j in sl], _vpos, cen, ax, u_ax, v_ax, tol_mm)
+                        for sl in r_early
+                    ):
+                        return False
                 sec_vids = sorted({v for tri in sec_tris for v in tri})
                 sec_pts = np.asarray([_vpos(v) for v in sec_vids], dtype=np.float64)
                 q_v = sec_pts - cen
@@ -2301,17 +2743,31 @@ class FreeformBSplinePass:
                 max_gap = float(np.diff(np.r_[th_v, th_v[0] + 2.0 * math.pi]).max())
                 th_span = 2.0 * math.pi - max_gap
                 is_closed = max_gap < math.radians(15.0)
-                if not is_closed and th_span < math.radians(70.0):
+                min_th_span = math.radians(50.0) if ring_ridge_split else math.radians(70.0)
+                if depth < max_depth and (is_closed or th_span >= min_th_span):
+                    sec_local = _split_ring_theta_tris(sec_tris, _vpos, cen, u_ax, v_ax, closed=is_closed)
+                    if len(sec_local) >= 2:
+                        ok_any = False
+                        for sl in sec_local:
+                            sub_ids = [sec_ids[j] for j in sl]
+                            if len(sub_ids) >= 24 and _fit_sector_recursive(sub_ids, depth + 1):
+                                ok_any = True
+                        if ok_any:
+                            return True
+                if not ring_ridge_split:
                     return False
-                sec_local = _split_ring_theta_tris(sec_tris, _vpos, cen, u_ax, v_ax, closed=is_closed)
-                if len(sec_local) < 2:
-                    return False
-                ok_any = False
-                for sl in sec_local:
-                    sub_ids = [sec_ids[j] for j in sl]
-                    if len(sub_ids) >= 24 and _fit_sector_recursive(sub_ids, depth + 1):
-                        ok_any = True
-                return ok_any
+                # Leaf fallback 1: split cleanly along a detected connected sharp internal ridge,
+                # accepting only genuinely non-elementary variable-radius smooth children.
+                ridge_local = _split_ring_ridge_tris(sec_tris, tri_nrm[sec_ids], dihedral_deg=20.0, min_verts=8)
+                if ridge_local and _try_non_elem_children(sec_ids, ridge_local):
+                    return True
+                # Leaf fallback 2: split cleanly along axial z = median(z) to separate an axial
+                # crest/bevel band from a smooth variable-radius fillet band.
+                if len(sec_ids) >= 120:
+                    z_local = _split_ring_z_tris(sec_tris, _vpos, cen, ax)
+                    if z_local and _try_non_elem_children(sec_ids, z_local):
+                        return True
+                return False
 
             return _fit_sector_recursive(comp_ids, 0)
 
@@ -2357,6 +2813,9 @@ class FreeformBSplinePass:
             if not raw_loops:
                 if fillet_patch and split_depth == 0 and len(comp_ids) > 512:
                     if _try_fillet_multiknot(comp_ids, z_hat, is_pinched=True):
+                        return True
+                if ring_fillet and ring_ridge_split and split_depth == 0 and len(comp_ids) > 512:
+                    if _try_ring_fillet_multiknot(comp_ids):
                         return True
                 if saddle and split_depth == 0 and 8 <= len(comp_ids) <= 512:
                     pinched.append(comp_ids)
@@ -2903,8 +3362,6 @@ class FreeformBSplinePass:
             smoothing = f"curves={count}, rejected={rejected}, "
             if prot_n:
                 smoothing += f"prot_curves={prot_n}, "
-        if ring_faces:
-            smoothing += f"ring_faces={ring_faces}, "
         if absorbed:
             smoothing += f"absorbed_planes={len(absorbed) - n_cyl}, "
             if n_cyl:
@@ -2917,8 +3374,21 @@ class FreeformBSplinePass:
             for comp in pinched:
                 for island in _smooth_islands(comp, adj, tri_nrm):
                     _try_saddle(island)
+            saddle_added = applied_faces - previous
+            if ring_fillet and ring_ridge_split:
+                for comp in pinched:
+                    if len(comp) < 24:
+                        continue
+                    if any(
+                        (pool[pi][1] in consumed_split_ids if pool[pi][0] == "split" else pool[pi][1] in consumed_unsplit_ids)
+                        for pi in comp
+                    ):
+                        continue
+                    _try_ring_fillet_multiknot(comp)
             _consume()
-            smoothing += f"saddle_charts={applied_faces - previous}, "
+            smoothing += f"saddle_charts={saddle_added}, "
+        if ring_faces:
+            smoothing += f"ring_faces={ring_faces}, "
         if applied_faces > 0:
             ctx.compaction["bspline_freeform_faces"] = (
                 int(ctx.compaction.get("bspline_freeform_faces", 0)) + applied_faces

@@ -61,6 +61,10 @@ def _circle_bisect_w22():
     return os.environ.get("WAVE6_UNIFY_CIRCLE_BISECT_W22", "1") != "0"
 
 
+def _circle_fix_w23():
+    return os.environ.get("WAVE6_UNIFY_CIRCLE_FIX_W23", "1") != "0"
+
+
 def _map(shape, kind):
     result = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, kind, result)
@@ -334,7 +338,8 @@ def _probe(group):
 
 
 def _unify(original, groups):
-    if all(g.natural for g in groups) or (len(groups) == 1 and groups[0].kind in ("Torus", "Sphere")
+    use_natural = any(g.natural for g in groups) if _circle_fix_w23() else all(g.natural for g in groups)
+    if use_natural or (len(groups) == 1 and groups[0].kind in ("Torus", "Sphere")
             and len(groups[0].faces) == _map(original, TopAbs_FACE).Extent()):
         return _rebuild(original, groups), "natural_chart"
     result = _same_domain(BRepBuilderAPI_Copy(original, True, False), groups)
@@ -1119,35 +1124,61 @@ class PeriodicSurfaceUnifyPass:
             # Always replay from the untouched input so group identities remain stable.
             # Each successful batch exports one candidate. Isolate failures by bisection.
             trial = accepted + batch
+            w23 = _circle_fix_w23()
             try:
                 base, strategy = _unify(original, trial)
+                base_checks = None
+                if (w23 and merge and strategy == "same_domain"
+                        and not BRepCheck_Analyzer(base, True, _fast_cache()).IsValid()):
+                    base_checks = {} if _fast_verify() else None
+                    base, strategy = _rebuild(original, trial, checked_volumes=base_checks), "natural_chart"
+
+                def _try_circle_merge(target_base):
+                    nonlocal merge_error
+                    try:
+                        binfo = {}
+                        cand, cnt = _merge_circles(target_base, trial, bisect_info=binfo)
+                        lb = ""
+                        if binfo.get("skipped_joints"):
+                            lb = (f"{binfo['first_error']}"
+                                  f"(kept={binfo['kept_joints']},"
+                                  f"skipped={binfo['skipped_joints']},"
+                                  f"tries={binfo['attempts']})")
+                        if cnt:
+                            pl, dv = verify(cand, trial, check_circles=True)
+                            if w23:
+                                merge_error = ""
+                            return cand, cnt, lb, pl, dv
+                    except Exception as exc:
+                        merge_error = str(exc)
+                    return None, 0, "", None, None
+
                 count = 0
                 local_bisect = ""
                 if merge:
-                    try:
-                        binfo = {}
-                        candidate, count = _merge_circles(base, trial, bisect_info=binfo)
-                        if binfo.get("skipped_joints"):
-                            local_bisect = (f"{binfo['first_error']}"
-                                            f"(kept={binfo['kept_joints']},"
-                                            f"skipped={binfo['skipped_joints']},"
-                                            f"tries={binfo['attempts']})")
-                        if count:
-                            payload, dev = verify(candidate, trial, check_circles=True)
-                    except Exception as exc:
-                        count = 0
-                        local_bisect = ""
-                        merge_error = str(exc)
+                    candidate, count, local_bisect, payload, dev = _try_circle_merge(base)
                 if not count:
                     candidate = base
                     try:
-                        payload, dev = verify(candidate, trial)
+                        payload, dev = verify(
+                            candidate, trial,
+                            checked=base_checks.get(id(candidate)) if base_checks else None,
+                        )
                     except ValueError as exc:
                         if str(exc) != "brepcheck" or strategy != "same_domain":
                             raise
                         checks = {} if _fast_verify() else None
-                        candidate, strategy = _rebuild(original, trial, checked_volumes=checks), "natural_chart"
-                        payload, dev = verify(candidate, trial, checked=checks.get(id(candidate)) if checks else None)
+                        rebuilt, strategy = _rebuild(original, trial, checked_volumes=checks), "natural_chart"
+                        if w23 and merge:
+                            mc, count, local_bisect, pl, dv = _try_circle_merge(rebuilt)
+                            if count:
+                                candidate, payload, dev = mc, pl, dv
+                        if not count:
+                            candidate = rebuilt
+                            payload, dev = verify(
+                                candidate, trial,
+                                checked=checks.get(id(candidate)) if checks else None,
+                            )
             except Exception as exc:
                 if len(batch) > 1:
                     mid = len(batch) // 2

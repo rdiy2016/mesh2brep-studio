@@ -59,6 +59,10 @@ def _wave22() -> bool:
     return os.environ.get("WAVE6_EXACT_CURVE_WAVE22", "1") != "0"
 
 
+def _exact_ellipse_w23() -> bool:
+    return os.environ.get("WAVE6_EXACT_ELLIPSE_W23", "1") != "0"
+
+
 def _fit_errors():
     return _BASE_ERRORS + _OCCT_ERRORS if _wave21() else _BASE_ERRORS
 
@@ -93,9 +97,48 @@ def _locks(ctx, vertices, points):
     locks = (set(getattr(ctx.seg, "protected_vertices", ())) |
              set(getattr(ctx, "protected_vertices", ())) |
              ctx.tight_ret_corners | ctx.locked_exact_v | ctx.seam_vertices)
-    for edges in (ctx.prot_set, getattr(ctx.seg, "protected_edges", ())):
-        for a, b in edges:
-            locks.update((a, b))
+    if _exact_ellipse_w23():
+        # Protected edges mark sharp dihedral seams (e.g. Cylinder-Plane rims),
+        # not individual discretization vertices along a smooth seam curve.
+        # Keep every crease endpoint (deg != 2), junction (deg >= 3), and sharp
+        # turn (>= 20 deg) locked; release only smooth deg-2 interior vertices.
+        prot_adj = defaultdict(set)
+        for edges in (ctx.prot_set, getattr(ctx.seg, "protected_edges", ())):
+            for a, b in edges:
+                if a == b:
+                    locks.add(a)
+                else:
+                    prot_adj[a].add(b)
+                    prot_adj[b].add(a)
+        if prot_adj:
+            xyz = getattr(ctx.seg, "vertices", ctx.verts)
+            if xyz is None:
+                locks.update(prot_adj)
+            else:
+                xyz_arr = np.asarray(xyz)
+                n_xyz = len(xyz_arr)
+                cos_lim = math.cos(math.radians(20))
+                for v, nbs in prot_adj.items():
+                    if (len(nbs) != 2 or not isinstance(v, (int, np.integer))
+                            or not (0 <= v < n_xyz)):
+                        locks.add(v)
+                        continue
+                    a, b = tuple(nbs)
+                    if (not isinstance(a, (int, np.integer))
+                            or not isinstance(b, (int, np.integer))
+                            or not (0 <= a < n_xyz and 0 <= b < n_xyz)):
+                        locks.add(v)
+                        continue
+                    d1 = xyz_arr[v] - xyz_arr[a]
+                    d2 = xyz_arr[b] - xyz_arr[v]
+                    l1 = float(np.linalg.norm(d1))
+                    l2 = float(np.linalg.norm(d2))
+                    if not (l1 > 0.0 and l2 > 0.0 and float(d1 @ d2) >= cos_lim * l1 * l2):
+                        locks.add(v)
+    else:
+        for edges in (ctx.prot_set, getattr(ctx.seg, "protected_edges", ())):
+            for a, b in edges:
+                locks.update((a, b))
     if not locks:
         return set()
     blocked = set()

@@ -4425,6 +4425,132 @@ def _crossing_corner_peel(
     return fi[(mesh_faces[fi] == best).any(axis=1)].tolist()
 
 
+def _planar_foldback_peel(
+    unit: _PatchUnit,
+    line_edge_pts: list[tuple[np.ndarray, np.ndarray, float, Any, Any]],
+    starts_le: np.ndarray,
+    ends_le: np.ndarray,
+    adj_m: np.ndarray,
+    thresh: float,
+    mesh_faces: np.ndarray,
+    v_cache: dict[int, TopoDS_Vertex],
+) -> list[int]:
+    """Identify a tiny isolated planar sliver peel (1-4 tris) at a pinched foldback edge pair.
+
+    TB-001 / TB-002 safe: operates strictly on planar face boundary triangles without
+    shortening curved chords or relaxing boundary plane constraints.
+    """
+    fi = unit.face_indices
+    if unit.kind != "plane" or len(fi) < 8 or len(line_edge_pts) < 4:
+        return []
+    ab = ends_le - starts_le
+    ab2 = np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-15)
+    mids = 0.5 * (starts_le + ends_le)
+    non_adj = ~adj_m
+    np.fill_diagonal(non_adj, False)
+    if not np.any(non_adj):
+        return []
+    thresh2 = thresh * thresh
+
+    hit_query_shapes: list[Any] = []
+    hit_all_shapes: list[Any] = []
+    hit_min_elen: dict[int, float] = {}
+    for q_kind, q_arr in (("mid", mids), ("start", starts_le), ("end", ends_le)):
+        diff = q_arr[None, :, :] - starts_le[:, None, :]
+        t = np.clip(np.einsum("ijk,ik->ij", diff, ab) / ab2[:, None], 0.0, 1.0)
+        closest = diff - t[:, :, None] * ab[:, None, :]
+        d2 = np.einsum("ijk,ijk->ij", closest, closest)
+        pairs = np.argwhere(non_adj & (d2 < thresh2))
+        for i_e, j_e in pairs.tolist():
+            _, _, li_e, va0, va1 = line_edge_pts[i_e]
+            _, _, lj_e, vb0, vb1 = line_edge_pts[j_e]
+            hit_all_shapes.extend((va0, va1, vb0, vb1))
+            if q_kind == "start":
+                hit_query_shapes.append(vb0)
+            elif q_kind == "end":
+                hit_query_shapes.append(vb1)
+            else:
+                hit_query_shapes.extend((vb0, vb1))
+            hit_min_elen[i_e] = min(hit_min_elen.get(i_e, float("inf")), li_e)
+            hit_min_elen[j_e] = min(hit_min_elen.get(j_e, float("inf")), lj_e)
+    if not hit_all_shapes:
+        return []
+
+    loop_vids: list[int] = []
+    seen_lv: set[int] = set()
+    for lp in (unit.outer_loop, *unit.hole_loops):
+        for v in lp:
+            if v not in seen_lv:
+                seen_lv.add(v)
+                loop_vids.append(v)
+
+    query_vids: set[int] = set()
+    cand_vids: list[int] = []
+    v_min_elen: dict[int, float] = {}
+    for v in loop_vids:
+        tv = v_cache.get(v)
+        if tv is None:
+            continue
+        if any(tv.IsSame(h) for h in hit_all_shapes):
+            cand_vids.append(v)
+            if any(tv.IsSame(h) for h in hit_query_shapes):
+                query_vids.add(v)
+            ml = float("inf")
+            for _, _, el_k, va0, va1 in line_edge_pts:
+                if tv.IsSame(va0) or tv.IsSame(va1):
+                    if el_k < ml:
+                        ml = el_k
+            v_min_elen[v] = ml
+    if not cand_vids:
+        return []
+
+    max_peel = max(4, int(0.15 * len(fi)))
+    expected_loops = 1 + len(unit.hole_loops)
+
+    def _valid_peel(v_subset: list[int]) -> np.ndarray | None:
+        mask = np.isin(mesh_faces[fi], v_subset).any(axis=1)
+        size = int(mask.sum())
+        if size == 0 or size > max_peel or len(fi) - size < 4:
+            return None
+        rest = fi[~mask]
+        if len(_connected_face_components(mesh_faces, rest)) != 1:
+            return None
+        loops = _extract_directed_boundary_loops(mesh_faces, rest)
+        if len(loops) != expected_loops:
+            return None
+        if any(len(set(lp)) != len(lp) for lp in loops):
+            return None
+        if len(set().union(*loops)) != sum(map(len, loops)):
+            return None
+        return fi[mask]
+
+    # Prefer a single folded query vertex touching the fewest triangles / shortest edge.
+    choices: list[tuple[int, int, float, int, list[int]]] = []
+    for v in cand_vids:
+        peeled = _valid_peel([v])
+        if peeled is not None:
+            choices.append((
+                0 if v in query_vids else 1,
+                len(peeled),
+                v_min_elen.get(v, float("inf")),
+                v,
+                peeled.tolist(),
+            ))
+    if choices:
+        return min(choices)[4]
+
+    # Fallback: try peeling the 2 smallest-fan pinched vertices together.
+    ordered = sorted(
+        cand_vids,
+        key=lambda v: (0 if v in query_vids else 1, int((mesh_faces[fi] == v).any(axis=1).sum()), v_min_elen.get(v, float("inf")), v),
+    )
+    if len(ordered) >= 2:
+        peeled2 = _valid_peel(ordered[:2])
+        if peeled2 is not None:
+            return peeled2.tolist()
+    return []
+
+
 @dataclass
 class _RetryCache:
     """Numeric results for one mesh only. Never share mutable OCCT topology."""
@@ -4441,10 +4567,10 @@ class _RetryCache:
     failed: set[int] = field(default_factory=set)
     previous_positions: np.ndarray | None = None
 
-    def mark_frontier(self, seg, bad, peeled):
+    def mark_frontier(self, seg, bad, peeled, *, initial_threshold: int = 48):
         """Only a scheduling hint. A clean probe always requires a full build."""
         # Short isolated peels normally settle on the very next attempt.
-        threshold = 1 if self.frontier else 48
+        threshold = 1 if self.frontier else initial_threshold
         self.frontier.clear()
         if len(peeled) < threshold:
             return
@@ -4681,7 +4807,11 @@ def _build_hybrid_once(
             seg, mesh, cfg, source, demoted_rids | bad, demoted_tris | tris, active, cache, stats["early_trims"],
         ))
     if sparse:
-        cache.mark_frontier(seg, bad, tris)
+        fast_resolve_w23 = (
+            bool(cfg.allow_bspline_freeform)
+            and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
+        )
+        cache.mark_frontier(seg, bad, tris, initial_threshold=1 if fast_resolve_w23 else 48)
     return solid, bad, tris, stats if solid is not None else {}
 
 
@@ -4745,25 +4875,26 @@ def _build_hybrid_pass(
     cap_roots: dict[tuple[int, int], dict[int, np.ndarray]] = {}
     torus_network: set[int] = set()
     blocked_seams: set[tuple[int, int]] = set()
+    fast_resolve_w23 = os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
+    static_face_min_elen: np.ndarray | None = None
+    static_face_alt: np.ndarray | None = None
+    if fast_resolve_w23 and len(retained_tris) >= 1024:
+        v0_st, v1_st, v2_st = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+        e01_st = np.linalg.norm(v1_st - v0_st, axis=1)
+        e12_st = np.linalg.norm(v2_st - v1_st, axis=1)
+        e20_st = np.linalg.norm(v0_st - v2_st, axis=1)
+        pos01 = np.where(e01_st > 1e-9, e01_st, np.inf)
+        pos12 = np.where(e12_st > 1e-9, e12_st, np.inf)
+        pos20 = np.where(e20_st > 1e-9, e20_st, np.inf)
+        static_face_min_elen = np.minimum(pos01, np.minimum(pos12, pos20))
+        a2_st = np.linalg.norm(np.cross(v1_st - v0_st, v2_st - v0_st), axis=1)
+        lm_st = np.maximum(e01_st, np.maximum(e12_st, e20_st))
+        alt_st = a2_st / np.maximum(lm_st, 1e-15)
+        static_face_alt = np.where(alt_st > 1e-9, alt_st, np.inf)
     for _pre_round in range(20):
         # Re-index active units cleanly
         for new_uid, u in enumerate(units):
             u.unit_id = new_uid
-
-        # Identify vertices touching ANY retained_facet (must stay topological breaks!)
-        retained_verts: set[int] = set()
-        ret_v_normals_snap: dict[int, list[np.ndarray]] = defaultdict(list)
-        if len(retained_tris) > 0:
-            retained_verts.update(np.unique(faces[retained_tris]).tolist())
-            rf_s = faces[retained_tris]
-            cr_s = np.cross(verts[rf_s[:, 1]] - verts[rf_s[:, 0]], verts[rf_s[:, 2]] - verts[rf_s[:, 0]])
-            ln_s = np.linalg.norm(cr_s, axis=1)
-            for idx_rs, (ar_s, br_s, cr_v) in enumerate(rf_s.tolist()):
-                if ln_s[idx_rs] > 1e-12:
-                    nr_u = cr_s[idx_rs] / ln_s[idx_rs]
-                    ret_v_normals_snap[ar_s].append(nr_u)
-                    ret_v_normals_snap[br_s].append(nr_u)
-                    ret_v_normals_snap[cr_v].append(nr_u)
 
         # Collect per-vertex incident units and boundary edges
         vert_units: dict[int, set[int]] = defaultdict(set)
@@ -4778,6 +4909,30 @@ def _build_hybrid_pass(
                     vert_units[a].add(u.unit_id)
                     directed_edge_owner[(a, b)] = u.unit_id
                     analytic_boundary_edges.add((a, b) if a < b else (b, a))
+
+        # Identify vertices touching ANY retained_facet (must stay topological breaks!)
+        retained_verts: set[int] = set()
+        ret_v_normals_snap: dict[int, list[np.ndarray]] = defaultdict(list)
+        if len(retained_tris) > 0:
+            rf_s = faces[retained_tris]
+            retained_verts.update(np.unique(rf_s).tolist())
+            if fast_resolve_w23 and len(retained_tris) >= 1024:
+                # ret_v_normals_snap is only queried on analytic boundary vertices (pair_groups).
+                an_mask = np.zeros(len(verts), dtype=bool)
+                if vert_units:
+                    an_mask[list(vert_units)] = True
+                rf_snap = rf_s[an_mask[rf_s].any(axis=1)]
+            else:
+                rf_snap = rf_s
+            if len(rf_snap) > 0:
+                cr_s = np.cross(verts[rf_snap[:, 1]] - verts[rf_snap[:, 0]], verts[rf_snap[:, 2]] - verts[rf_snap[:, 0]])
+                ln_s = np.linalg.norm(cr_s, axis=1)
+                for idx_rs, (ar_s, br_s, cr_v) in enumerate(rf_snap.tolist()):
+                    if ln_s[idx_rs] > 1e-12:
+                        nr_u = cr_s[idx_rs] / ln_s[idx_rs]
+                        ret_v_normals_snap[ar_s].append(nr_u)
+                        ret_v_normals_snap[br_s].append(nr_u)
+                        ret_v_normals_snap[cr_v].append(nr_u)
 
         for (a, b), ua in directed_edge_owner.items():
             ub = directed_edge_owner.get((b, a), -1)
@@ -5280,18 +5435,28 @@ def _build_hybrid_pass(
                 pre_check_edges.add((a, b))
             else:
                 mixed_check_edges.append((a, b))
-        if len(retained_tris) > 0:
-            for a_t, b_t, c_t in faces[retained_tris].tolist():
-                for u_e, v_e in ((a_t, b_t), (b_t, c_t), (c_t, a_t)):
-                    if u_e in vertex_xyz or v_e in vertex_xyz:
-                        pre_check_edges.add((u_e, v_e) if u_e < v_e else (v_e, u_e))
-
         guard_b_tris: list[tuple[int, int, int]] = []
         if len(retained_tris) > 0:
-            for fi_t in retained_tris.tolist():
-                a_t, b_t, c_t = faces[fi_t].tolist()
-                if a_t in vertex_xyz or b_t in vertex_xyz or c_t in vertex_xyz:
+            if fast_resolve_w23 and len(retained_tris) >= 1024:
+                snap_v_mask = np.zeros(len(verts), dtype=bool)
+                if vertex_xyz:
+                    snap_v_mask[list(vertex_xyz)] = True
+                rf_touch = faces[retained_tris]
+                rf_touch = rf_touch[snap_v_mask[rf_touch].any(axis=1)]
+                for a_t, b_t, c_t in rf_touch.tolist():
                     guard_b_tris.append((a_t, b_t, c_t))
+                    for u_e, v_e in ((a_t, b_t), (b_t, c_t), (c_t, a_t)):
+                        if u_e in vertex_xyz or v_e in vertex_xyz:
+                            pre_check_edges.add((u_e, v_e) if u_e < v_e else (v_e, u_e))
+            else:
+                for a_t, b_t, c_t in faces[retained_tris].tolist():
+                    for u_e, v_e in ((a_t, b_t), (b_t, c_t), (c_t, a_t)):
+                        if u_e in vertex_xyz or v_e in vertex_xyz:
+                            pre_check_edges.add((u_e, v_e) if u_e < v_e else (v_e, u_e))
+                for fi_t in retained_tris.tolist():
+                    a_t, b_t, c_t = faces[fi_t].tolist()
+                    if a_t in vertex_xyz or b_t in vertex_xyz or c_t in vertex_xyz:
+                        guard_b_tris.append((a_t, b_t, c_t))
         for u_gb in units:
             if u_gb.kind == "plane" and len(u_gb.outer_loop) == 3 and not u_gb.hole_loops:
                 a_t, b_t, c_t = u_gb.outer_loop[0], u_gb.outer_loop[1], u_gb.outer_loop[2]
@@ -5465,19 +5630,41 @@ def _build_hybrid_pass(
         min_ret_alt = float("inf")
         if len(retained_tris) > 0:
             rf = faces[retained_tris]
-            v0r, v1r, v2r = verts_snap_arr[rf[:, 0]], verts_snap_arr[rf[:, 1]], verts_snap_arr[rf[:, 2]]
-            e01 = np.linalg.norm(v1r - v0r, axis=1)
-            e12 = np.linalg.norm(v2r - v1r, axis=1)
-            e20 = np.linalg.norm(v0r - v2r, axis=1)
-            pos_r = np.concatenate((e01, e12, e20))
-            pos_r = pos_r[pos_r > 1e-9]
-            if len(pos_r) > 0:
-                out_elen_list.append(float(np.min(pos_r)))
-            a2r = np.linalg.norm(np.cross(v1r - v0r, v2r - v0r), axis=1)
-            lmr = np.maximum(e01, np.maximum(e12, e20))
-            alts_r = a2r / np.maximum(lmr, 1e-15)
-            if np.any(alts_r > 1e-9):
-                min_ret_alt = float(np.min(alts_r[alts_r > 1e-9]))
+            if (
+                fast_resolve_w23
+                and static_face_min_elen is not None
+                and static_face_alt is not None
+                and len(retained_tris) >= 1024
+            ):
+                snap_m = np.zeros(len(verts), dtype=bool)
+                if vertex_xyz:
+                    snap_m[list(vertex_xyz)] = True
+                dyn_m = snap_m[rf].any(axis=1)
+                if np.any(~dyn_m):
+                    st_idx = retained_tris[~dyn_m]
+                    st_min_e = float(np.min(static_face_min_elen[st_idx]))
+                    if math.isfinite(st_min_e):
+                        out_elen_list.append(st_min_e)
+                    st_min_a = float(np.min(static_face_alt[st_idx]))
+                    if math.isfinite(st_min_a):
+                        min_ret_alt = min(min_ret_alt, st_min_a)
+                rf_eval = rf[dyn_m]
+            else:
+                rf_eval = rf
+            if len(rf_eval) > 0:
+                v0r, v1r, v2r = verts_snap_arr[rf_eval[:, 0]], verts_snap_arr[rf_eval[:, 1]], verts_snap_arr[rf_eval[:, 2]]
+                e01 = np.linalg.norm(v1r - v0r, axis=1)
+                e12 = np.linalg.norm(v2r - v1r, axis=1)
+                e20 = np.linalg.norm(v0r - v2r, axis=1)
+                pos_r = np.concatenate((e01, e12, e20))
+                pos_r = pos_r[pos_r > 1e-9]
+                if len(pos_r) > 0:
+                    out_elen_list.append(float(np.min(pos_r)))
+                a2r = np.linalg.norm(np.cross(v1r - v0r, v2r - v0r), axis=1)
+                lmr = np.maximum(e01, np.maximum(e12, e20))
+                alts_r = a2r / np.maximum(lmr, 1e-15)
+                if np.any(alts_r > 1e-9):
+                    min_ret_alt = min(min_ret_alt, float(np.min(alts_r[alts_r > 1e-9])))
 
         for u in units:
             if u.kind == "plane" and len(u.outer_loop) == 3 and not u.hole_loops:
@@ -5544,8 +5731,15 @@ def _build_hybrid_pass(
         ret_v_normals: dict[int, list[np.ndarray]] = defaultdict(list)
         if vert_region_gaps and len(retained_tris) > 0:
             v_gap_set = set(vert_region_gaps.keys())
-            for fi_rg in retained_tris.tolist():
-                a_g, b_g, c_g = faces[fi_rg].tolist()
+            if fast_resolve_w23 and len(retained_tris) >= 1024:
+                gap_m = np.zeros(len(verts), dtype=bool)
+                gap_m[list(v_gap_set)] = True
+                rf_g = faces[retained_tris]
+                rf_g = rf_g[gap_m[rf_g].any(axis=1)]
+                iter_rg = rf_g.tolist()
+            else:
+                iter_rg = faces[retained_tris].tolist()
+            for a_g, b_g, c_g in iter_rg:
                 if a_g in v_gap_set or b_g in v_gap_set or c_g in v_gap_set:
                     p0_g, p1_g, p2_g = verts_snap_arr[a_g], verts_snap_arr[b_g], verts_snap_arr[c_g]
                     ng = np.cross(p1_g - p0_g, p2_g - p0_g)
@@ -5761,11 +5955,26 @@ def _build_hybrid_pass(
                 uncovered[v] = viable
 
         # 2. Weighted greedy hitting set for multi-region vertex conflicts
+        prevert_priority_w23 = os.getenv("WAVE6_PREVERT_PRIORITY_W23", "1") != "0"
+
         def _region_weight(rid_w: int) -> float:
             reg_w = seg.regions[rid_w]
             kind_bonus = 4.0 if reg_w.kind != "plane" else 1.0
             gap_pen = 1.0 + rid_worst_gap.get(rid_w, 0.0) / 0.005
-            return (max(1.0, float(reg_w.face_count)) * kind_bonus) / gap_pen
+            base_w = (max(1.0, float(reg_w.face_count)) * kind_bonus) / gap_pen
+            if not prevert_priority_w23 or reg_w.kind != "plane" or reg_w.face_count > 4:
+                return base_w
+            # Bounded planar quality tie-breaker for small planes (<= 4 tris):
+            # Protects larger laser-flat planes from being demoted by tiny tilted quads
+            # without altering curved-primitive ordering (TB-004 safe) or rescuing warped planes.
+            rms_w = float(reg_w.rms_error_mm)
+            ang_w = float(reg_w.max_normal_error_deg)
+            area_w = float(reg_w.area_mm2)
+            if ang_w <= 0.15 and rms_w <= 0.00035 and area_w >= 1.0:
+                return base_w * min(3.5, area_w)
+            if area_w < 1.0 and (ang_w > 0.20 or rms_w > 0.0004):
+                return base_w / (1.0 + ang_w / 0.25 + rms_w / 0.0005)
+            return base_w
 
         while uncovered:
             rid_hits: Counter[int] = Counter()
@@ -5921,11 +6130,16 @@ def _build_hybrid_pass(
                         # Sibling unit of a multi-unit region has zero conflicted vertices -> keep intact!
                         carved_subs_rid.append(u)
                         continue
-                    # A tiny disconnected fragment exhausted by the new ring
-                    # need not take its healthy siblings with it.
+                    # A tiny disconnected fragment exhausted (or too small to carve further)
+                    # need not take its healthy curved siblings with it.
+                    tot_v_tris = sum(len(s.face_indices) for s in v_units)
                     if (
-                        not is_plane_u and carved_counts[rid_u] and n_peel == len(u.face_indices)
-                        and 5 * n_peel <= sum(len(s.face_indices) for s in v_units)
+                        not is_plane_u and carved_counts[rid_u]
+                        and 5 * len(u.face_indices) <= tot_v_tris
+                        and (
+                            n_peel == len(u.face_indices)
+                            or (prevert_priority_w23 and len(u.face_indices) < min_tris_carve)
+                        )
                     ):
                         carved_peel_rid.append(u.face_indices)
                         carved_any_unit = True
@@ -7758,6 +7972,7 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         if unit.orig_region_id in offending_rids and pending is None:
             continue
         corner_peel: list[int] = []
+        foldback_peel: list[int] = []
         try:
             outer_w = build_wire_for_unit(unit, unit.outer_loop)
             fm = BRepBuilderAPI_MakeFace(unit.bundle.surface, outer_w, True)
@@ -7891,6 +8106,11 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                         starts_le, ends_le, adj_m, 1.6 * target_step_prec
                     )
                     if pinched_a:
+                        if os.getenv("WAVE6_PLANAR_FOLDBACK_PEEL_W23", "1") != "0":
+                            foldback_peel = _planar_foldback_peel(
+                                unit, line_edge_pts, starts_le, ends_le, adj_m,
+                                1.6 * target_step_prec, faces, v_cache,
+                            )
                         raise ValueError(
                             f"smlib_pinched_face_edges(sep={sep_a:.6f}mm<{1.6*target_step_prec:.6f})"
                         )
@@ -8013,6 +8233,16 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
                             unit.orig_region_id, f"partial_peel_uv({n_loc} tris): face_brepcheck_invalid"
                         )
                         peeled_local = True
+            if foldback_peel and str(exc).startswith("smlib_pinched_face_edges"):
+                tot_r = max(1, rid_total_tris.get(unit.orig_region_id, len(unit.face_indices)))
+                already_p = max(0, tot_r - rid_active_tris.get(unit.orig_region_id, len(unit.face_indices)))
+                if (already_p + len(foldback_peel)) <= int(0.30 * tot_r):
+                    offending_tris.update(int(t) for t in foldback_peel)
+                    demotion_reasons.setdefault(
+                        unit.orig_region_id,
+                        f"partial_peel_foldback({len(foldback_peel)} tris): {str(exc)[:80]}",
+                    )
+                    peeled_local = True
             if corner_peel and str(exc) == "face_brepcheck_invalid":
                 total = rid_total_tris[unit.orig_region_id]
                 removed = total - rid_active_tris[unit.orig_region_id]
@@ -8239,6 +8469,32 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
 
     if local:
         return None, set(), set(), {}  # Local audits must never assemble a partial solid.
+
+    # Pre-BSpline analytic-only reverse deviation gate (WAVE6_FREEFORM_FAST_RESOLVE_W23):
+    # On large un-decimated freeform builds, any analytic face exceeding cfg.tolerance_mm
+    # from the original STL mesh will inevitably fail final bidirectional verification AFTER
+    # expensive FreeformBSplinePass + retained compaction + ExactCurveCompactPass. Catch and
+    # demote those analytic offenders immediately (~1-2s) before running freeform fitting!
+    if (
+        cfg.allow_bspline_freeform
+        and cfg.verify_bidirectional
+        and len(retained_tris) >= 2048
+        and analytic_faces
+        and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
+    ):
+        ref_src = source if source is not None else seg
+        ref_m = trimesh.Trimesh(ref_src.vertices, ref_src.faces, process=False)
+        an_comp = TopoDS_Compound()
+        builder.MakeCompound(an_comp)
+        for _, f_an in analytic_faces:
+            builder.Add(an_comp, f_an)
+        ok_an, r_an, an_witnesses = _quick_verify_analytic_reverse(an_comp, ref_m, cfg.tolerance_mm)
+        if not ok_an and an_witnesses:
+            an_offenders = _locate_nearest_analytic_regions(units, verts, faces, an_witnesses)
+            if an_offenders:
+                for rid_an in an_offenders:
+                    demotion_reasons[rid_an] = f"pre_bspline_deviation_exceeded(rev={r_an:.5f})"
+                return None, an_offenders, set(), {}
 
     # Delay optional strip coarsening until the carve/altitude pass has
     # succeeded. A change on a distant trim in an earlier pass can otherwise
@@ -8738,15 +8994,52 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
             locked_post.add(v_p)
         for t_sp in split_ret_tris:
             locked_post.update(faces[t_sp].tolist())
-        ret_work_faces, moved_post = _decimate_retained_subset(
-            verts_snap_arr,
-            verts,
-            ret_work_faces,
-            locked_post,
-            tol_mm=post_dec_tol,
-            min_alt_mm=max(4.0e-4, 4.0 * target_step_prec),
-            min_edge_mm=max(6.0e-4, 15.0 * target_step_prec),
-        )
+        if (
+            freeform_lock_verts
+            and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
+            and len(ret_work_faces) >= 1024
+        ):
+            lk_mask = np.zeros(len(verts), dtype=bool)
+            lk_ids = [v for v in locked_post if 0 <= v < len(verts)]
+            if lk_ids:
+                lk_mask[lk_ids] = True
+            tri_all_locked = lk_mask[ret_work_faces].all(axis=1)
+            if np.any(tri_all_locked):
+                locked_ret_f = ret_work_faces[tri_all_locked]
+                active_ret_f = ret_work_faces[~tri_all_locked]
+                if len(active_ret_f) >= 16:
+                    dec_active, moved_post = _decimate_retained_subset(
+                        verts_snap_arr,
+                        verts,
+                        active_ret_f,
+                        locked_post,
+                        tol_mm=post_dec_tol,
+                        min_alt_mm=max(4.0e-4, 4.0 * target_step_prec),
+                        min_edge_mm=max(6.0e-4, 15.0 * target_step_prec),
+                    )
+                    ret_work_faces = np.vstack((locked_ret_f, dec_active)) if len(dec_active) > 0 else locked_ret_f
+                else:
+                    moved_post = {}
+            else:
+                ret_work_faces, moved_post = _decimate_retained_subset(
+                    verts_snap_arr,
+                    verts,
+                    ret_work_faces,
+                    locked_post,
+                    tol_mm=post_dec_tol,
+                    min_alt_mm=max(4.0e-4, 4.0 * target_step_prec),
+                    min_edge_mm=max(6.0e-4, 15.0 * target_step_prec),
+                )
+        else:
+            ret_work_faces, moved_post = _decimate_retained_subset(
+                verts_snap_arr,
+                verts,
+                ret_work_faces,
+                locked_post,
+                tol_mm=post_dec_tol,
+                min_alt_mm=max(4.0e-4, 4.0 * target_step_prec),
+                min_edge_mm=max(6.0e-4, 15.0 * target_step_prec),
+            )
         compaction["interior_collapses"] = (len(unsplit_ret_idx) - len(ret_work_faces)) // 2
         for vid_m, pt_m in moved_post.items():
             v_cache.pop(vid_m, None)
@@ -8976,7 +9269,23 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         # - If 1-3 warped/pinched border triangles fail flatness or manifold/pinch checks, peels ONLY
         #   those border triangles (up to 2 rings) instead of exploding the entire flat wall!
         seed_tol_m = min(4.0e-6, 0.16 * target_step_prec)
-        ret_list = list(range(len(ret_work_faces)))
+        if (
+            consumed_ret_tris
+            and len(ret_work_faces) >= 1024
+            and os.getenv("WAVE6_FREEFORM_FAST_RESOLVE_W23", "1") != "0"
+        ):
+            unconsumed_idx = [t for t in range(len(ret_work_faces)) if t not in consumed_ret_tris]
+            if unconsumed_idx:
+                unc_v_mask = np.zeros(len(verts_snap_arr), dtype=bool)
+                unc_v_mask[ret_work_faces[unconsumed_idx].ravel()] = True
+                # Keep unconsumed tris plus any consumed border tris touching an unconsumed vertex
+                # (needed for exact neighbor dihedral in _cluster_boundary_sin_min).
+                keep_cl = unc_v_mask[ret_work_faces].any(axis=1)
+                ret_list = np.flatnonzero(keep_cl).tolist()
+            else:
+                ret_list = []
+        else:
+            ret_list = list(range(len(ret_work_faces)))
         ret_edge_owners: dict[tuple[int, int], list[int]] = defaultdict(list)
         for t in ret_list:
             a_r, b_r, c_r = ret_work_faces[t].tolist()
@@ -8987,20 +9296,22 @@ def _materialize_hybrid(state, pass_registry, pair_undirected_edges, pair_cf_cac
         # Build coplanar-candidate triangle adjacency (never cross analytic boundary edges!
         # Across protected edges, allow merging strictly coplanar retained triangles when normals
         # match within ~1.8 deg and plane dev <= 0.5*seed_tol_m.)
-        v0_r = verts_snap_arr[ret_work_faces[:, 0]]
-        v1_r = verts_snap_arr[ret_work_faces[:, 1]]
-        v2_r = verts_snap_arr[ret_work_faces[:, 2]]
-        cr_r = np.cross(v1_r - v0_r, v2_r - v0_r)
-        ln_r = np.linalg.norm(cr_r, axis=1)
         ret_normals: dict[int, np.ndarray] = {}
         ret_areas: dict[int, float] = {}
-        for idx_r, t in enumerate(ret_list):
-            if ln_r[idx_r] > 1e-12:
-                ret_normals[t] = cr_r[idx_r] / ln_r[idx_r]
-                ret_areas[t] = 0.5 * float(ln_r[idx_r])
-            else:
-                ret_normals[t] = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-                ret_areas[t] = 0.0
+        if ret_list:
+            rl_arr = np.asarray(ret_list, dtype=np.int32)
+            v0_r = verts_snap_arr[ret_work_faces[rl_arr, 0]]
+            v1_r = verts_snap_arr[ret_work_faces[rl_arr, 1]]
+            v2_r = verts_snap_arr[ret_work_faces[rl_arr, 2]]
+            cr_r = np.cross(v1_r - v0_r, v2_r - v0_r)
+            ln_r = np.linalg.norm(cr_r, axis=1)
+            for idx_r, t in enumerate(ret_list):
+                if ln_r[idx_r] > 1e-12:
+                    ret_normals[t] = cr_r[idx_r] / ln_r[idx_r]
+                    ret_areas[t] = 0.5 * float(ln_r[idx_r])
+                else:
+                    ret_normals[t] = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+                    ret_areas[t] = 0.0
 
         ret_adj: dict[int, list[int]] = defaultdict(list)
         copl_prot_tol = 0.5 * seed_tol_m
@@ -10043,6 +10354,47 @@ def _quick_verify_shape_against_mesh(
     if (f_max > limit or r_max > limit) and not witnesses:
         witnesses = [np.asarray(fwd["point_mm"] if f_max >= r_max else rev["point_mm"], dtype=np.float64)]
     return (f_max <= limit and r_max <= limit), (f_max, r_max, witnesses)
+
+
+def _quick_verify_analytic_reverse(
+    analytic_shape: TopoDS_Shape,
+    mesh: trimesh.Trimesh,
+    limit: float,
+) -> tuple[bool, float, list[np.ndarray]]:
+    """Fast reverse (analytic CAD -> full STL mesh) check before expensive freeform fitting.
+
+    Any point on an analytic face exceeding ``limit`` from the complete original STL mesh is
+    guaranteed to violate ``step_to_stl_max_mm`` on the final solid (zero false positives).
+    """
+    from engine.solvers.wave6.verify_fast import directed, fitted_surface_mesh
+
+    try:
+        probe = BRepBuilderAPI_Copy(analytic_shape, True, False).Shape()
+        cad_mesh = fitted_surface_mesh(probe, limit)
+    except Exception:
+        return True, 0.0, []
+    bad_pts: list[tuple[float, np.ndarray]] = []
+
+    def _collect(pts: np.ndarray, dists: Any) -> None:
+        d_arr = np.asarray(dists, dtype=np.float64)
+        idx = np.flatnonzero(d_arr > limit)
+        if len(idx) == 0:
+            return
+        order = idx[np.argsort(-d_arr[idx])]
+        for k in order.tolist():
+            p = np.asarray(pts[k], dtype=np.float64)
+            if all(float(np.linalg.norm(p - q)) >= 0.4 for _, q in bad_pts):
+                bad_pts.append((float(d_arr[k]), p))
+                if len(bad_pts) >= 32:
+                    break
+
+    rev = directed(cad_mesh, mesh, indexed=True, observe=_collect)
+    r_max = float(rev["max_mm"])
+    bad_pts.sort(key=lambda item: -item[0])
+    witnesses = [p for _, p in bad_pts]
+    if r_max > limit and not witnesses:
+        witnesses = [np.asarray(rev["point_mm"], dtype=np.float64)]
+    return (r_max <= limit), r_max, witnesses
 
 
 def build_brep(
