@@ -880,9 +880,31 @@ class StudioEngine:
                 seg_png = str(p)
             m1 = res1.to_dict()
             m1.pop("face_labels", None)
+            seg_timeline_steps = seg_extra.pop("seg_timeline_steps", None) or []
             if isinstance(m1.get("extra"), dict):
                 m1["extra"].pop("seg_face_region_ids", None)
                 m1["extra"].pop("seg_regions_meta", None)
+                m1["extra"].pop("seg_timeline_steps", None)
+            if seg_timeline_steps:
+                for st_s1 in seg_timeline_steps:
+                    st_s1.setdefault("mesh_path", str(seg_mesh))
+                s1_tl_path = s1_dir / "seg_timeline.json"
+                s1_tl_path.write_text(
+                    json.dumps(
+                        {
+                            "version": "1.0",
+                            "seg_mesh_path": str(seg_mesh),
+                            "brep_mesh_path": "",
+                            "disabled_passes": list(seg_extra.get("disabled_passes") or []),
+                            "steps": seg_timeline_steps,
+                            "passes": list(seg_pass_trace),
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                m1["timeline_path"] = str(s1_tl_path)
             m1["feature_tags"] = list(seg_extra.get("seg_feature_tags") or [])
             m1["pass_trace"] = list(seg_pass_trace)
             seg_node = self.db.record_node(
@@ -937,6 +959,7 @@ class StudioEngine:
                 m2["extra"].pop("seg_regions_meta", None)
                 m2["extra"].pop("stage1_tri_centroids", None)
                 m2["extra"].pop("stage1_tri_rids", None)
+                m2["extra"].pop("brep_timeline_steps", None)
             if res2.step_path and Path(res2.step_path).exists() and occt_available():
                 _emit_stage("brep", 0.82, "Stage 2 重建", "正在提取 STEP 拓扑点/线/面索引与逐面算子映射...", "")
                 insp = inspect_step_with_occt(
@@ -965,6 +988,54 @@ class StudioEngine:
                 # Reuse seg mesh & png if preview-only Stage 2
                 brep_mesh = Path(seg_node.get("mesh_json_path") or "")
                 brep_png = seg_node.get("preview_png") or ""
+
+            # Assemble unified Stage 1 + Stage 2 Step-by-Step Pipeline Timeline JSON
+            brep_tl_steps = list(s2_extra.get("brep_timeline_steps") or [])
+            if brep_tl_steps:
+                s1_steps_merged: list[dict[str, Any]] = []
+                s1_passes_merged: list[dict[str, Any]] = list((seg_node.get("metrics") or {}).get("pass_trace") or [])
+                s1_tl_p_str = str((seg_node.get("metrics") or {}).get("timeline_path") or "")
+                if s1_tl_p_str and Path(s1_tl_p_str).exists():
+                    try:
+                        s1_tl_obj = json.loads(Path(s1_tl_p_str).read_text(encoding="utf-8"))
+                        s1_steps_merged = list(s1_tl_obj.get("steps") or [])
+                        if s1_tl_obj.get("passes"):
+                            s1_passes_merged = list(s1_tl_obj.get("passes") or [])
+                    except Exception:
+                        pass
+                seg_mesh_str = str(seg_node.get("mesh_json_path") or "")
+                last_s1_labels = s1_steps_merged[-1].get("face_labels") if s1_steps_merged else None
+                for st_s2 in brep_tl_steps:
+                    if st_s2.get("view_mode") == "brep_mesh":
+                        st_s2["mesh_path"] = str(brep_mesh)
+                        if m2.get("surface_counts"):
+                            st_s2["counts"] = dict(m2["surface_counts"])
+                    else:
+                        st_s2["mesh_path"] = seg_mesh_str
+                        if last_s1_labels is not None and "face_labels" not in st_s2:
+                            st_s2["face_labels"] = last_s1_labels
+                s2_tl_path = s2_dir / "pipeline_timeline.json"
+                s2_tl_path.write_text(
+                    json.dumps(
+                        {
+                            "version": "1.0",
+                            "seg_mesh_path": seg_mesh_str,
+                            "brep_mesh_path": str(brep_mesh),
+                            "disabled_passes": list(
+                                dict.fromkeys(
+                                    list((seg_node.get("metrics") or {}).get("disabled_passes") or [])
+                                    + list(s2_extra.get("disabled_passes") or [])
+                                )
+                            ),
+                            "steps": [*s1_steps_merged, *brep_tl_steps],
+                            "passes": [*s1_passes_merged, *list(res2.pass_trace or [])],
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                m2["timeline_path"] = str(s2_tl_path)
 
             brep_node = self.db.record_node(
                 part_id=part_id,

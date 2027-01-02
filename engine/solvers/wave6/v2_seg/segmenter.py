@@ -3203,6 +3203,25 @@ def segment_mesh(
                     feat = raw_feat
                     denoise_rolled_back = True
 
+    # Snapshot pre-post_select labels for lightweight Step-by-Step Pipeline Timeline visualization
+    _kmap_tl = {"plane": 0, "cylinder": 1, "cone": 2, "sphere": 3, "torus": 4, "retained_facet": 5}
+    _pre_ps_code_by_rid = {
+        int(r.region_id): (
+            8
+            if (r.kind == "retained_facet" and ((r.params or {}).get("is_helical_thread") or (r.params or {}).get("non_elementary")))
+            else _kmap_tl.get(str(r.kind), 5)
+        )
+        for r in chosen.regions
+    }
+    _pre_ps_labels = np.array(
+        [_pre_ps_code_by_rid.get(int(rid), 5) for rid in chosen.face_region_ids.tolist()],
+        dtype=np.int8,
+    )
+    _pre_ps_reg_counts: dict[str, int] = {}
+    for _r_ps in chosen.regions:
+        _pre_ps_reg_counts[str(_r_ps.kind)] = _pre_ps_reg_counts.get(str(_r_ps.kind), 0) + 1
+    _pre_decomp_labels = chosen.metadata.get("_pre_decompose_labels")
+
     # Additive recovery must not change which normal partition wins.
     post = SegPassContext(phase="post_select", feat=feat, cfg=cfg, seg=chosen,
                           source_path=source_path, source_sha256=source_sha256, t0=t0,
@@ -3212,6 +3231,10 @@ def segment_mesh(
     registry.run_phase("post_select", post)
     chosen = post.seg
     chosen.metadata["seg_pass_trace"] = post.pass_trace
+    chosen.metadata["_pre_post_select_labels"] = _pre_ps_labels
+    chosen.metadata["_pre_post_select_region_counts"] = _pre_ps_reg_counts
+    if _pre_decomp_labels is not None:
+        chosen.metadata["_pre_decompose_labels"] = _pre_decomp_labels
 
     if denoise_ran:
         trace_list = list(chosen.metadata.get("seg_pass_trace") or [])
@@ -3248,7 +3271,8 @@ def segment_mesh(
 
     # Tag curved/helical non-elementary Stage 1 retained regions so Stage 2 preserves them
     # as untouched triangular facets instead of compacting them into fake planar polygons.
-    _cos_nonelem = float(np.cos(np.radians(15.0)))
+    from .passes.smooth_cc_completeness_pass import _is_curved_non_planar
+
     for r_ne in chosen.regions:
         if r_ne.kind != "retained_facet":
             continue
@@ -3257,16 +3281,10 @@ def segment_mesh(
             continue
         f_ne = r_ne.face_indices
         if f_ne is not None and len(f_ne) >= 16:
-            fn_ne = feat.face_normals[f_ne]
-            fa_ne = feat.face_areas[f_ne]
-            mean_n = np.sum(fn_ne * fa_ne[:, None], axis=0)
-            tot_a = float(np.sum(fa_ne))
-            mean_norm = float(np.linalg.norm(mean_n))
-            if tot_a > 1e-12 and mean_norm > 1e-12:
-                u_mean = mean_n / mean_norm
-                dots_ne = np.clip(fn_ne @ u_mean, -1.0, 1.0)
-                if (mean_norm / tot_a) < 0.96 or float(np.percentile(dots_ne, 10)) < _cos_nonelem:
-                    r_ne.params["non_elementary"] = True
+            if _is_curved_non_planar(
+                feat, f_ne, angle_deg=4.0, plane_dev_tol_mm=float(cfg.fit_budget_mm)
+            ):
+                r_ne.params["non_elementary"] = True
 
     chosen.metadata["runtime_sec"] = round(time.perf_counter() - t0, 4)
     return chosen
@@ -3332,10 +3350,25 @@ def _segment_features(
         feature_tags=extract_seg_feature_tags(feat),
     )
 
+    _pre_decomp_labels_local: np.ndarray | None = None
+    _kmap_pd = {"plane": 0, "cylinder": 1, "cone": 2, "sphere": 3, "torus": 4, "retained_facet": 5}
     for phase in ("pre_decompose", "decompose", "post_decompose", "merge", "finalize"):
         reg.run_phase(phase, ctx)
+        if phase == "pre_decompose":
+            _pd_arr = np.full(len(feat.faces), 7, dtype=np.int8)
+            for _p_pd in ctx.patches:
+                _pr_pd = getattr(_p_pd, "params", None) or {}
+                _c_pd = (
+                    8
+                    if (_p_pd.kind == "retained_facet" and (_pr_pd.get("is_helical_thread") or _pr_pd.get("non_elementary")))
+                    else _kmap_pd.get(str(_p_pd.kind), 5)
+                )
+                _pd_arr[np.asarray(_p_pd.faces, dtype=np.int32)] = _c_pd
+            _pre_decomp_labels_local = _pd_arr
 
     assert ctx.seg is not None, "Stage 1 finalize pass failed to produce a SegmentationResult"
+    if _pre_decomp_labels_local is not None:
+        ctx.seg.metadata["_pre_decompose_labels"] = _pre_decomp_labels_local
     ctx.seg.metadata["seg_feature_tags"] = list(ctx.feature_tags)
     ctx.seg.metadata["seg_pass_trace"] = list(ctx.pass_trace)
     # Decode per-region Stage 1 operator provenance from vectorized face_pass_mask

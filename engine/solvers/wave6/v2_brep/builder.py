@@ -11192,14 +11192,32 @@ def build_brep(
         if cfg.enforce_smlib_vise and (cfg.min_edge_collapse_mm > 0.0 or cfg.min_altitude_flip_mm > 0.0)
         else seg
     )
+    planes_before_merge = sum(1 for r in work_seg.regions if r.kind == "plane")
     if cfg.enforce_smlib_vise:
         work_seg = _merge_coplanar_adjacent_planes(work_seg)
+    planes_after_merge = sum(1 for r in work_seg.regions if r.kind == "plane")
+    cyls_before_merge = sum(1 for r in work_seg.regions if r.kind == "cylinder")
     if os.getenv("WAVE6_MERGE_COAXIAL_CYL_W26", "1") != "0":
         work_seg.populate_face_indices()
         work_seg = _merge_coaxial_adjacent_cylinders(work_seg, float(cfg.tolerance_mm))
+    cyls_after_merge = sum(1 for r in work_seg.regions if r.kind == "cylinder")
+    cyls_snapped = 0
     if os.getenv("WAVE6_CIRCUMCIRCLE_SNAP_W25", "1") != "0":
         work_seg.populate_face_indices()
+        _r_before = {r.region_id: float(r.params.get("radius", 0.0)) for r in work_seg.regions if r.kind == "cylinder"}
         work_seg = _snap_circumcircle_cylinders(work_seg, float(cfg.tolerance_mm))
+        cyls_snapped = sum(
+            1
+            for r in work_seg.regions
+            if r.kind == "cylinder" and abs(float(r.params.get("radius", 0.0)) - _r_before.get(r.region_id, 0.0)) > 1e-8
+        )
+    prebuild_telemetry = {
+        "planes_before_merge": planes_before_merge,
+        "planes_after_merge": planes_after_merge,
+        "cyls_before_merge": cyls_before_merge,
+        "cyls_after_merge": cyls_after_merge,
+        "cyls_snapped": cyls_snapped,
+    }
     dec_tol = min(float(cfg.decimate_retained_tol_mm), 0.325 * float(cfg.tolerance_mm))
     if dec_tol > 0.0 and not skip_predec:
         if callable(cfg.progress_cb):
@@ -11464,7 +11482,7 @@ def build_brep(
         chord_edges=stats["chord_edges"],
         retained_triangles=stats["retained_triangles"],
         retained_quads=stats["retained_quads"],
-        retained_compaction=stats.get("retained_compaction", {}),
+        retained_compaction={**prebuild_telemetry, **(stats.get("retained_compaction") or {})},
         feature_tags=stats.get("feature_tags", []),
         pass_trace=stats.get("pass_trace", []),
         unified_region_ids=stats.get("unified_region_ids", ()),

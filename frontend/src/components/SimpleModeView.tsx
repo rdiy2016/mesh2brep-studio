@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { exportLocalFile } from "../api";
-import type { PartRecord, QualityReport } from "../types";
+import type { PartRecord, QualityReport, TimelineStep } from "../types";
+import { PipelineTimelineBar } from "./PipelineTimelineBar";
 import { Viewport3D } from "./Viewport3D";
 
 interface Props {
@@ -14,7 +15,12 @@ interface Props {
   onDeletePart: (pid: string, name: string) => void;
   onUploadFiles: (files: FileList | File[]) => void;
   onGenerateSynthetic: () => void;
-  onRunPipeline: (partId: string, stages: string[], reuseSegId?: string) => Promise<void> | void;
+  onRunPipeline: (
+    partId: string,
+    stages: string[],
+    reuseSegId?: string,
+    disabledPasses?: string[]
+  ) => Promise<void> | void;
   onOpenReport: (partId: string) => void;
   onToast: (msg: string) => void;
 }
@@ -36,7 +42,12 @@ export const SimpleModeView: React.FC<Props> = ({
 }) => {
   // Default to Stage 0 (Source STL with visible triangle facets!) so user immediately sees the input mesh
   const [viewLayer, setViewLayer] = useState<"stl" | "seg" | "brep">("stl");
+  const [activeTimelineStep, setActiveTimelineStep] = useState<TimelineStep | null>(null);
   const [dragOver, setDragOver] = useState(false);
+
+  useEffect(() => {
+    setActiveTimelineStep(null);
+  }, [selectedPart?.part_id, selectedPart?.latest_brep?.node_id, selectedPart?.latest_seg?.node_id]);
   const [partQuery, setPartQuery] = useState("");
   const [partFilter, setPartFilter] = useState<"all" | "fail" | "stale" | "pending">("all");
 
@@ -51,14 +62,23 @@ export const SimpleModeView: React.FC<Props> = ({
     return true;
   });
 
-  const runAndFocus = async (partId: string, stages: string[], reuseSegId?: string) => {
-    await onRunPipeline(partId, stages, reuseSegId);
+  const runAndFocus = async (
+    partId: string,
+    stages: string[],
+    reuseSegId?: string,
+    disabledPasses?: string[]
+  ) => {
+    setActiveTimelineStep(null);
+    await onRunPipeline(partId, stages, reuseSegId, disabledPasses);
     if (stages.includes("brep")) setViewLayer("brep");
     else if (stages.includes("seg")) setViewLayer("seg");
   };
 
   const effectiveLayer: "stl" | "seg" | "brep" = (() => {
     if (!selectedPart) return "stl";
+    if (activeTimelineStep) {
+      return activeTimelineStep.view_mode === "brep_mesh" ? "brep" : "seg";
+    }
     if (viewLayer === "brep" && selectedPart.latest_brep?.mesh_json_path) return "brep";
     if (viewLayer === "seg" && selectedPart.latest_seg?.mesh_json_path) return "seg";
     return "stl";
@@ -66,6 +86,12 @@ export const SimpleModeView: React.FC<Props> = ({
 
   const activeMeshPath = (() => {
     if (!selectedPart) return "";
+    if (activeTimelineStep) {
+      if (activeTimelineStep.view_mode === "brep_mesh") {
+        return activeTimelineStep.mesh_path || selectedPart.latest_brep?.mesh_json_path || "";
+      }
+      return activeTimelineStep.mesh_path || selectedPart.latest_seg?.mesh_json_path || "";
+    }
     if (effectiveLayer === "brep") return selectedPart.latest_brep!.mesh_json_path;
     if (effectiveLayer === "seg") return selectedPart.latest_seg!.mesh_json_path;
     return selectedPart.stl_mesh_json;
@@ -73,10 +99,17 @@ export const SimpleModeView: React.FC<Props> = ({
 
   const activeTitle = (() => {
     if (!selectedPart) return "";
+    if (activeTimelineStep) return `🔬 算子显微镜 · ${activeTimelineStep.title}`;
     if (effectiveLayer === "brep" && selectedPart.latest_brep) return `Stage 2 重建 STEP · ${selectedPart.latest_brep.label}`;
     if (effectiveLayer === "seg" && selectedPart.latest_seg) return `Stage 1 分割着色 · ${selectedPart.latest_seg.label}`;
     return `Stage 0 原始 STL · ${selectedPart.display_name}`;
   })();
+
+  const activeTimelinePath = String(
+    selectedPart?.latest_brep?.metrics?.timeline_path ||
+      selectedPart?.latest_seg?.metrics?.timeline_path ||
+      ""
+  );
 
   const activeStepPath = selectedPart?.latest_verify?.step_path || selectedPart?.latest_brep?.step_path || "";
   const activePngPath = selectedPart?.latest_brep?.preview_png || selectedPart?.latest_seg?.preview_png || selectedPart?.stl_preview_png || "";
@@ -313,20 +346,32 @@ export const SimpleModeView: React.FC<Props> = ({
       <div className="workspace-main">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, flexShrink: 0 }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button className={effectiveLayer === "stl" ? "primary" : ""} onClick={() => setViewLayer("stl")}>
+            <button
+              className={!activeTimelineStep && effectiveLayer === "stl" ? "primary" : ""}
+              onClick={() => {
+                setActiveTimelineStep(null);
+                setViewLayer("stl");
+              }}
+            >
               Stage 0 · 原始 STL
             </button>
             <button
-              className={effectiveLayer === "seg" ? "primary" : ""}
+              className={!activeTimelineStep && effectiveLayer === "seg" ? "primary" : ""}
               disabled={!selectedPart?.latest_seg}
-              onClick={() => setViewLayer("seg")}
+              onClick={() => {
+                setActiveTimelineStep(null);
+                setViewLayer("seg");
+              }}
             >
               Stage 1 · 分割着色 {selectedPart?.latest_seg ? `(残留 ${selectedPart.latest_seg.metrics.retained_triangles ?? "-"})` : ""}
             </button>
             <button
-              className={effectiveLayer === "brep" ? "primary" : ""}
+              className={!activeTimelineStep && effectiveLayer === "brep" ? "primary" : ""}
               disabled={!selectedPart?.latest_brep}
-              onClick={() => setViewLayer("brep")}
+              onClick={() => {
+                setActiveTimelineStep(null);
+                setViewLayer("brep");
+              }}
             >
               Stage 2 · 重建 STEP {selectedPart?.latest_brep ? `(面 ${selectedPart.latest_brep.metrics.faces ?? selectedPart.latest_brep.metrics.face_count ?? "-"})` : ""}
             </button>
@@ -462,6 +507,19 @@ export const SimpleModeView: React.FC<Props> = ({
           );
         })()}
 
+        {selectedPart && activeTimelinePath && (
+          <PipelineTimelineBar
+            partId={selectedPart.part_id}
+            timelinePath={activeTimelinePath}
+            busy={busy}
+            activeStepId={activeTimelineStep?.step_id || null}
+            onSelectStep={(st) => setActiveTimelineStep(st)}
+            onRerunWithDisabledPasses={(disabled) =>
+              runAndFocus(selectedPart.part_id, ["seg", "brep", "verify"], undefined, disabled)
+            }
+          />
+        )}
+
         <div style={{ flex: 1, minHeight: 0 }}>
           <Viewport3D
             meshPath={activeMeshPath}
@@ -470,6 +528,16 @@ export const SimpleModeView: React.FC<Props> = ({
             stlTriangleCount={selectedPart?.triangle_count}
             brepFaceCount={selectedPart?.latest_brep?.metrics?.faces ?? selectedPart?.latest_brep?.metrics?.face_count}
             brepSurfaceCounts={selectedPart?.latest_brep?.metrics?.surface_counts}
+            faceTypesOverride={
+              activeTimelineStep && activeTimelineStep.view_mode === "seg_labels"
+                ? activeTimelineStep.face_labels || null
+                : null
+            }
+            overrideSurfaceCounts={
+              activeTimelineStep && activeTimelineStep.view_mode === "seg_labels"
+                ? activeTimelineStep.counts || null
+                : null
+            }
           />
         </div>
       </div>

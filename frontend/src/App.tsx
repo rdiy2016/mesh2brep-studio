@@ -256,14 +256,22 @@ export default function App() {
     }
   };
 
-  const handleRunPipeline = async (partId: string, stages: string[], reuseSegId?: string) => {
+  const handleRunPipeline = async (
+    partId: string,
+    stages: string[],
+    reuseSegId?: string,
+    disabledPasses?: string[]
+  ) => {
     setBusy(true);
     try {
       const job = await api.startJob({
         part_id: partId,
         stages,
         parent_seg_id: reuseSegId || "",
-        options: { allow_bspline_freeform: allowBspline },
+        options: {
+          allow_bspline_freeform: allowBspline,
+          ...(disabledPasses && disabledPasses.length > 0 ? { disabled_passes: disabledPasses } : {}),
+        },
       });
       await syncJobsOnce();
       await new Promise<boolean>((resolve) => {

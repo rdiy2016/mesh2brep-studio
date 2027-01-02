@@ -17,6 +17,8 @@ interface Props {
   stlTriangleCount?: number;
   brepFaceCount?: number;
   brepSurfaceCounts?: Record<string, number>;
+  faceTypesOverride?: number[] | null;
+  overrideSurfaceCounts?: Record<string, number> | null;
 }
 
 type PickMode = "face" | "edge" | "vertex" | "off";
@@ -159,6 +161,8 @@ export const Viewport3D: React.FC<Props> = ({
   stlTriangleCount,
   brepFaceCount,
   brepSurfaceCounts,
+  faceTypesOverride = null,
+  overrideSurfaceCounts = null,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [meshData, setMeshData] = useState<MeshPayload | null>(null);
@@ -384,7 +388,10 @@ export const Viewport3D: React.FC<Props> = ({
     const nTris = meshData.triangle_count;
     const pos = new Float32Array(meshData.positions);
     const nrm = new Float32Array(meshData.normals);
-    const ft = meshData.face_types;
+    const ft =
+      faceTypesOverride && faceTypesOverride.length === nTris
+        ? faceTypesOverride
+        : meshData.face_types;
     const fidsAll = meshData.face_ids || [];
     const fallbackFaceIdSet = new Set<number>();
     if (meshData.brep_faces) {
@@ -815,7 +822,7 @@ export const Viewport3D: React.FC<Props> = ({
       handlesRef.current = {};
       renderer.dispose();
     };
-  }, [meshData]);
+  }, [meshData, faceTypesOverride]);
 
   // Instant style & theme update without rebuilding WebGL or resetting camera!
   useEffect(() => {
@@ -1498,7 +1505,8 @@ export const Viewport3D: React.FC<Props> = ({
                 </span>
               )}
               {Object.entries(SURFACE_COLORS).map(([code, info]) => {
-                const cnt = meshData.surface_counts[info.key] || 0;
+                const countsSrc = overrideSurfaceCounts || meshData.surface_counts;
+                const cnt = countsSrc[info.key] || 0;
                 if (!cnt) return null;
                 return (
                   <span key={code}>

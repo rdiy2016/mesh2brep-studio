@@ -345,7 +345,9 @@ def save_segmentation(
         "fit_budget_mm": float(result.fit_budget_mm),
         "regions": [r.to_dict() for r in result.regions],
         "adjacencies": [a.to_dict() for a in result.adjacencies],
-        "metadata": _to_jsonable(result.metadata),
+        "metadata": _to_jsonable(
+            {k: v for k, v in (result.metadata or {}).items() if not str(k).startswith("_")}
+        ),
     }
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return json_path, npz_path

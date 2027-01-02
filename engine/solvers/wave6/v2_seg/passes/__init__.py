@@ -29,6 +29,7 @@ from .coplanar_recovery_passes import (
 from .fast_single_primitive_pass import FastSinglePrimitivePass
 from .helical_thread_bypass_pass import HelicalThreadBypassPass
 from .residual_strip_pass import ResidualStripPass
+from .smooth_cc_completeness_pass import SmoothCCCompletenessPass
 from .anchored_quad_pass import AnchoredQuadPass
 from .soft_crease_recovery_passes import (
     AnchoredSliverPlanePass,
@@ -64,6 +65,7 @@ def create_default_seg_registry(extra_passes: list[Any] | None = None) -> SegPas
         CoplanarSubfacetPass(),
         SoftCreaseAnalyticPass(),
         AnchoredSliverPlanePass(),
+        SmoothCCCompletenessPass(),
     )
     for ep in (*builtin, *(extra_passes or [])):
         if str(getattr(ep, "name", "")) not in disabled:
@@ -89,6 +91,7 @@ __all__ = [
     "SegPassContext",
     "SegPassExecutionRecord",
     "SegPassRegistry",
+    "SmoothCCCompletenessPass",
     "SoftCreaseAnalyticPass",
     "StrictFinalizeAndGuardPass",
     "create_default_seg_registry",

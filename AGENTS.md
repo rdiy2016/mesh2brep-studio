@@ -20,7 +20,7 @@ Mesh2BRep reconstruction is strictly decoupled into 3 stages backed by a Danus-s
 
 ## 3. Universal Geometric Invariants & Operator Report Spec (Anti-Overfit)
 - **STRICTLY FORBIDDEN**: Branching on filename, `part_id`, region index, or hardcoded bounding-box thresholds tuned to a single benchmark part.
-- Every new/updated operator PR or `.oppack.zip` release MUST include a compliant `OPERATOR_REPORT.md` following `docs/OPERATOR_REPORT_SPEC.md` (verified via `python -m engine.cli validate-report <path>`):
+- Every new/updated operator PR or `.oppack.zip` release MUST obey **`docs/OPERATOR_ARCHITECTURE_SPEC.md`** (5-stage contract, one-operator-one-file registry rule, metadata immutability, Smooth-CC All-or-Nothing law, and non-elementary read-only passthrough — enforced by `engine/tests/test_operator_architecture_contracts.py`) and include a compliant `OPERATOR_REPORT.md` following `docs/OPERATOR_REPORT_SPEC.md` (verified via `python -m engine.cli validate-report <path>`):
   - **Public/Synthetic Parts (`public_images`, recommended)**: attach locked-camera before/after 4-view + zoom PNG comparisons locally under `images/`.
   - **Confidential/Private Parts (`redacted_private_with_synthetic_proof`)**: screenshots of proprietary parts may be omitted, PROVIDED sample IDs are anonymized (`PRIVACY_SCAN: leaks=0`), full A/B quantitative tables + local visual verification statements are included, and a public synthetic micro-fixture unit test proves the fix.
 

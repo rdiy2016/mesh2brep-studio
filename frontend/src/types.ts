@@ -354,6 +354,40 @@ export interface HealthInfo {
   storage?: StorageStats;
 }
 
+export interface TimelineStep {
+  step_id: string;
+  stage: "stage1" | "stage2";
+  phase: string;
+  pass_name: string;
+  title: string;
+  summary: string;
+  wall_ms: number;
+  applied: number;
+  rolled_back: number;
+  view_mode: "seg_labels" | "brep_mesh";
+  mesh_path?: string;
+  counts?: Record<string, number>;
+  face_labels?: number[];
+}
+
+export interface PipelineTimelinePayload {
+  version: string;
+  seg_mesh_path: string;
+  brep_mesh_path: string;
+  disabled_passes: string[];
+  steps: TimelineStep[];
+  passes: Array<{
+    pass_name: string;
+    phase?: string;
+    category?: string;
+    guard_matched?: boolean;
+    applied?: number;
+    rolled_back?: number;
+    wall_ms?: number;
+    notes?: string;
+  }>;
+}
+
 export const SURFACE_COLORS: Record<number, { key: string; label: string; hex: string }> = {
   0: { key: "plane", label: "平面 Plane", hex: "#94a3b8" },
   1: { key: "cylinder", label: "圆柱 Cylinder", hex: "#38bdf8" },
