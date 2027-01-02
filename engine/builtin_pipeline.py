@@ -42,6 +42,7 @@ from .geometry_io import (
     render_4view_png,
 )
 from .model_registry import ModelRegistry
+from .operator_registry import OperatorRegistry
 from .protocol import SURFACE_TYPES, Stage1Output, Stage2Output, Stage3Output
 from .quality_report import write_quality_report_files
 
@@ -414,31 +415,47 @@ def _sampled_hausdorff_mm(a: np.ndarray, b: np.ndarray, max_pts: int = 50000) ->
     return float(max(d1, d2))
 
 
-def load_external_plugin(plugin_path: Path | None) -> tuple[Any, Any, Any]:
+def load_external_plugin(
+    plugin_path: Path | None,
+    operator_registry: OperatorRegistry | None = None,
+) -> tuple[Any, Any, Any]:
     """
     Resolve active Stage 1 / Stage 2 / Stage 3 engines:
-      1. By default uses the bundled Wave 6.2 AtomicPass (8-Pass) + Pure-CPU
-         DiffGlobFit Industrial Champion (`wave6_v2_seg` + `wave6_atomic_brep`,
-         95.04 Gold-12 / 94.87 Core-8 / 21/21 PASS) whenever OCCT + SciPy +
-         Trimesh are available (set `MESH2BREP_SOLVER=builtin` for lightweight mode).
-      2. External `.py` plugins can EITHER override `create_stage1/2/3()` OR drop in
-         single modular rules via `register_passes(registry)`.
+      1. By default uses the bundled Wave 6.2 AtomicPass + Pure-CPU DiffGlobFit
+         solver (`wave6_v2_seg` + `wave6_atomic_brep`) whenever OCCT + SciPy +
+         Trimesh are available, injecting any enabled user operator packs from
+         `operator_registry` directly into Stage 1 `SegPassRegistry` and Stage 2
+         `V2PassRegistry` (set `MESH2BREP_SOLVER=builtin` for lightweight mode).
+      2. External `.py` plugins (or operator packs exporting `create_stage1/2/3()`)
+         can override individual stages or inject passes via `register_passes()`.
     """
     import os
     from .passes import create_default_registry
     from .solvers.wave6_adapter import Wave6Builder, Wave6Segmenter, wave6_available
 
     registry = create_default_registry()
+    if operator_registry is not None:
+        operator_registry.apply_to_builtin_registry(registry)
+
     prefer = os.environ.get("MESH2BREP_SOLVER", "wave6").strip().lower()
     use_wave6 = (prefer != "builtin") and wave6_available()
 
     if use_wave6:
-        s1: Any = Wave6Segmenter()
-        s2: Any = Wave6Builder()
+        s1: Any = Wave6Segmenter(operator_registry=operator_registry)
+        s2: Any = Wave6Builder(operator_registry=operator_registry)
     else:
         s1 = BuiltinSegmenter()
         s2 = BuiltinBuilder(pass_registry=registry)
     s3: Any = BuiltinVerifier()
+
+    if operator_registry is not None:
+        overrides = operator_registry.get_stage_overrides()
+        if "stage1" in overrides:
+            s1 = overrides["stage1"]
+        if "stage2" in overrides:
+            s2 = overrides["stage2"]
+        if "stage3" in overrides:
+            s3 = overrides["stage3"]
 
     if not plugin_path or not Path(plugin_path).exists():
         return s1, s2, s3
@@ -467,16 +484,56 @@ class StudioEngine:
         self.data_dir = Path(data_dir)
         self.db = FactGraphDB(self.data_dir)
         self.models = ModelRegistry(self.data_dir)
+        self.operators = OperatorRegistry(self.data_dir)
         self.external_plugin = external_plugin
+        self.engine_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    def reload_engine_modules(self) -> dict[str, Any]:
+        """Hot-reload all user operator packs & pass registries without closing the app."""
+        import importlib
+        import sys
+
+        importlib.invalidate_caches()
+        reloaded_core: list[str] = []
+        for mod_name in sorted(list(sys.modules.keys())):
+            if mod_name.startswith((
+                "engine.solvers.wave6.v2_seg.passes.",
+                "engine.solvers.wave6.v2_brep.passes.",
+            )):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and not mod_name.endswith(".base"):
+                    try:
+                        importlib.reload(mod)
+                        reloaded_core.append(mod_name)
+                    except Exception:
+                        pass
+        for pkg_name in (
+            "engine.solvers.wave6.v2_seg.passes",
+            "engine.solvers.wave6.v2_brep.passes",
+        ):
+            mod = sys.modules.get(pkg_name)
+            if mod is not None:
+                try:
+                    importlib.reload(mod)
+                    reloaded_core.append(pkg_name)
+                except Exception:
+                    pass
+        op_res = self.operators.reload_all()
+        return {
+            **op_res,
+            "reloaded_core_modules": len(reloaded_core),
+            "passes_count": len(self.list_registered_passes()),
+            "active_solver": self.active_solver_name(),
+        }
 
     def list_registered_passes(self) -> list[dict[str, Any]]:
-        """List all active AtomicPasses (Wave 6.2 + DiffGlobFit industrial passes, built-in passes, or external `register_passes()`)."""
+        """List all active AtomicPasses (Wave 6.2 + DiffGlobFit industrial passes, built-in passes, or enabled user operator packs)."""
         from .passes import create_default_registry
         from .solvers.wave6_adapter import Wave6Builder, wave6_pass_specs
 
-        _, s2, _ = load_external_plugin(self.external_plugin)
+        _, s2, _ = load_external_plugin(self.external_plugin, operator_registry=self.operators)
         if isinstance(s2, Wave6Builder):
-            specs = wave6_pass_specs()
+            specs = wave6_pass_specs(operator_registry=self.operators)
         else:
             reg = getattr(s2, "pass_registry", None) or create_default_registry()
             specs = reg.list_specs()
@@ -492,7 +549,7 @@ class StudioEngine:
         return specs
 
     def active_solver_name(self) -> str:
-        _, s2, _ = load_external_plugin(self.external_plugin)
+        _, s2, _ = load_external_plugin(self.external_plugin, operator_registry=self.operators)
         return str(getattr(s2, "plugin_id", "builtin"))
 
     def impact_rerun(
@@ -744,7 +801,8 @@ class StudioEngine:
         options = dict(options or {})
         part = self.db.get_part(part_id)
         stl_path = Path(part["stl_path"])
-        s1, s2, s3 = load_external_plugin(self.external_plugin)
+        s1, s2, s3 = load_external_plugin(self.external_plugin, operator_registry=self.operators)
+        op_fp = self.operators.active_fingerprint()
         enabled_models = self.models.get_enabled_models()
         model_ids = [f"{m['name']}@{m['sha256'][:8]}" for m in enabled_models]
         run_tag = f"run_{int(time.time() * 1000)}"
@@ -822,7 +880,7 @@ class StudioEngine:
                 stage="seg",
                 label=label or f"Stage 1 · {s1.plugin_id}",
                 plugin_id=s1.plugin_id,
-                code_sha=getattr(s1, "code_version", "0.1.0"),
+                code_sha=f"{getattr(s1, 'code_version', '0.1.0')}+{op_fp}" if op_fp != "builtin" else getattr(s1, "code_version", "0.1.0"),
                 models=model_ids,
                 evidence_level="HYPOTHESIS",
                 passed=True,
@@ -901,7 +959,7 @@ class StudioEngine:
                 parent_node_id=seg_node["node_id"],
                 label=label or f"Stage 2 · {s2.plugin_id}",
                 plugin_id=s2.plugin_id,
-                code_sha=getattr(s2, "code_version", "0.1.0"),
+                code_sha=f"{getattr(s2, 'code_version', '0.1.0')}+{op_fp}" if op_fp != "builtin" else getattr(s2, "code_version", "0.1.0"),
                 models=seg_node.get("models", []),
                 evidence_level="HYPOTHESIS",
                 passed=True,

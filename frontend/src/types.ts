@@ -270,6 +270,65 @@ export interface QualityReport {
   stage2_passes: { name: string; applied: number; rolled_back: number; wall_ms: number; notes: string }[];
 }
 
+export interface OperatorReportValidation {
+  valid: boolean;
+  schema: string;
+  metadata: Record<string, string>;
+  visual_evidence_mode: string;
+  local_images: string[];
+  sections_found: number[];
+  has_ab_table: boolean;
+  privacy_leaks: string[];
+  errors: string[];
+  warnings: string[];
+  report_path?: string;
+}
+
+export interface OperatorPassBrief {
+  name: string;
+  stage: string;
+  phase: string;
+  category: string;
+  version: string;
+  priority: number;
+  target_features: string[];
+}
+
+export interface OperatorPack {
+  id: string;
+  name: string;
+  display_name: string;
+  version: string;
+  stage: "stage1_seg" | "stage2_brep" | "both" | "stage3_verify" | string;
+  pack_kind: "single_py" | "zip_pack" | string;
+  author: string;
+  license: string;
+  ablation_env: string;
+  description: string;
+  entry_path: string;
+  report_path: string;
+  has_report?: boolean;
+  report_validation?: OperatorReportValidation | null;
+  hooks: string[];
+  provided_passes: OperatorPassBrief[];
+  removed_passes: string[];
+  sha256: string;
+  size_kb: number;
+  enabled: boolean;
+  exists: boolean;
+  installed_at: string;
+}
+
+export interface OperatorReportPayload {
+  id: string;
+  name: string;
+  has_report: boolean;
+  report_path?: string;
+  markdown: string;
+  validation: OperatorReportValidation | null;
+  images: { rel: string; abs_path: string }[];
+}
+
 export interface HealthInfo {
   ok: boolean;
   app: string;
@@ -278,6 +337,12 @@ export interface HealthInfo {
   offline_only: boolean;
   bind_host: string;
   port: number;
+  engine_pid?: number;
+  engine_started_at?: string;
+  reload_generation?: number;
+  operator_pack_count?: number;
+  enabled_operator_pack_count?: number;
+  operator_fingerprint?: string;
   occt_available: boolean;
   pil_available: boolean;
   active_solver?: string;

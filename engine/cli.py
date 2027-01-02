@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .builtin_pipeline import StudioEngine
 from .mcp_bridge import run_mcp
+from .operator_report import default_operator_report_template, validate_operator_report_file
 from .server import run_server
 from .synthetic_bench import generate_public_benchmark_suite
 
@@ -38,6 +39,23 @@ def main() -> int:
     p_imp.add_argument("--step", type=Path, required=True)
     p_imp.add_argument("--eval-json", type=Path, default=None)
     p_imp.add_argument("--label", type=str, default="Imported STEP")
+
+    p_val = sub.add_parser("validate-report", help="Validate an OPERATOR_REPORT.md against docs/OPERATOR_REPORT_SPEC.md")
+    p_val.add_argument("report", type=Path)
+
+    p_init = sub.add_parser("init-operator-report", help="Generate a standard OPERATOR_REPORT.md template")
+    p_init.add_argument("--out", type=Path, default=Path("OPERATOR_REPORT.md"))
+    p_init.add_argument("--name", type=str, default="pass_custom_operator")
+    p_init.add_argument("--stage", type=str, default="stage2_brep", choices=["stage1_seg", "stage2_brep", "both"])
+    p_init.add_argument(
+        "--visual-mode",
+        type=str,
+        default="public_images",
+        choices=["public_images", "redacted_private_with_synthetic_proof"],
+    )
+
+    p_op = sub.add_parser("install-operator", help="Install a .py or .oppack.zip operator pack into local data_dir")
+    p_op.add_argument("pack", type=Path)
 
     args = ap.parse_args()
 
@@ -69,6 +87,25 @@ def main() -> int:
             eval_json_path=args.eval_json,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "validate-report":
+        res = validate_operator_report_file(args.report)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["valid"] else 1
+    if args.cmd == "init-operator-report":
+        md = default_operator_report_template(
+            operator_name=args.name,
+            stage=args.stage,
+            visual_mode=args.visual_mode,
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(md, encoding="utf-8")
+        print(json.dumps({"ok": True, "path": str(args.out.resolve())}, ensure_ascii=False))
+        return 0
+    if args.cmd == "install-operator":
+        eng = StudioEngine(args.data_dir, args.plugin)
+        entry = eng.operators.install_from_path(args.pack)
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
         return 0
     return 1
 

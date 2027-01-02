@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api, initEngineBase } from "./api";
+import { api, initEngineBase, restartLocalEngine } from "./api";
 import { AiDebugPanel } from "./components/AiDebugPanel";
 import { CockpitMatrix } from "./components/CockpitMatrix";
 import { FactGraphView } from "./components/FactGraphView";
+import { OperatorManagerModal } from "./components/OperatorManagerModal";
 import { QualityReportModal } from "./components/QualityReportModal";
 import { RunStatusPanel } from "./components/RunStatusPanel";
 import { SimpleModeView } from "./components/SimpleModeView";
 import { VisualCompare } from "./components/VisualCompare";
-import type { ActivityEvent, FactNode, HealthInfo, JobInfo, PartRecord, QualityReport, VisualTicket } from "./types";
+import type { ActivityEvent, FactNode, HealthInfo, JobInfo, OperatorPack, PartRecord, QualityReport, VisualTicket } from "./types";
 
 export default function App() {
   const [mode, setMode] = useState<"simple" | "cockpit">("simple");
@@ -37,6 +38,11 @@ export default function App() {
   const [reportModalOpen, setReportModalOpen] = useState<boolean>(false);
   const [reportLoading, setReportLoading] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string>("");
+
+  // Offline Hot-Pluggable Operator Packs & Engine-Only Restart State
+  const [operators, setOperators] = useState<OperatorPack[]>([]);
+  const [operatorModalOpen, setOperatorModalOpen] = useState<boolean>(false);
+  const [restartingEngine, setRestartingEngine] = useState<boolean>(false);
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
@@ -75,15 +81,17 @@ export default function App() {
   const refreshAll = useCallback(
     async (preferPartId?: string) => {
       try {
-        const [h, pRes, tRes, jSnap] = await Promise.all([
+        const [h, pRes, tRes, opRes, jSnap] = await Promise.all([
           api.health(),
           api.listParts(),
           api.listTickets(),
+          api.listOperators().catch(() => ({ operators: [], reload_generation: 1, active_fingerprint: "builtin" })),
           api.getJobStatus(0).catch(() => null),
         ]);
         setHealth(h);
         setParts(pRes.parts);
         setTickets(tRes.tickets);
+        setOperators(opRes.operators || []);
         if (jSnap) {
           setActiveJob(jSnap.active_job);
           setLastJob(jSnap.last_job);
@@ -194,7 +202,12 @@ export default function App() {
     try {
       for (const f of arr) {
         const lower = f.name.toLowerCase();
-        if (lower.endsWith(".step") || lower.endsWith(".stp")) {
+        if (lower.endsWith(".py") || lower.endsWith(".oppack.zip") || lower.endsWith(".zip")) {
+          const res = await api.uploadFile(f, "operator");
+          const op = res.operator;
+          toast(`⚛️ 已导入并即时热加载算子包：${op?.display_name || f.name}（无需重启软件）`);
+          setOperatorModalOpen(true);
+        } else if (lower.endsWith(".step") || lower.endsWith(".stp")) {
           if (!lastPid) {
             toast("导入 .step 前请先拖入或选中对应的源 .stl 零件！");
           } else {
@@ -206,7 +219,7 @@ export default function App() {
           lastPid = res.part.part_id;
           toast(`📥 已导入 STL：${res.part.display_name} (${res.part.triangle_count.toLocaleString()} tris)`);
         } else {
-          toast(`跳过不支持的文件格式（仅支持 .stl / .step / .stp）：${f.name}`);
+          toast(`跳过不支持的文件格式（支持 .stl / .step / .py / .oppack.zip）：${f.name}`);
         }
       }
       await refreshAll(lastPid);
@@ -263,9 +276,27 @@ export default function App() {
     }
   };
 
+  const handleRestartEngine = async () => {
+    if (activeJob?.status === "running") {
+      toast("⚠️ 当前有重建任务正在运行，请等待完成后再重启引擎");
+      return;
+    }
+    setRestartingEngine(true);
+    try {
+      const res = await restartLocalEngine();
+      await refreshAll(selectedPartId);
+      toast(`⚡ ${res.detail}`);
+    } catch (e: any) {
+      toast("重启引擎失败: " + (e?.message || e));
+    } finally {
+      setRestartingEngine(false);
+    }
+  };
+
   const selectedPart = parts.find((p) => p.part_id === selectedPartId) || null;
   const openTicketCnt = tickets.filter((t) => t.status === "open").length;
-  const effectiveBusy = busy || activeJob?.status === "running";
+  const enabledOpCnt = operators.filter((o) => o.enabled && o.exists).length;
+  const effectiveBusy = busy || restartingEngine || activeJob?.status === "running";
 
   return (
     <div
@@ -308,7 +339,21 @@ export default function App() {
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            className={enabledOpCnt > 0 ? "purple" : ""}
+            onClick={() => setOperatorModalOpen(true)}
+            title="离线导入、启停或热重载新算子（.py / .oppack.zip），查看算子改进报告规范"
+          >
+            ⚛️ 算子库{enabledOpCnt > 0 ? ` (${enabledOpCnt})` : ""}
+          </button>
+          <button
+            onClick={handleRestartEngine}
+            disabled={effectiveBusy}
+            title="不关闭桌面窗口，仅重启后台 Python/OCCT 引擎并重新加载全部算子"
+          >
+            {restartingEngine ? "⏳ 重启引擎..." : "⚡ 重启引擎"}
+          </button>
           <button
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             title="切换白天 / 夜晚 CAD 工作台主题"
@@ -386,6 +431,7 @@ export default function App() {
                 nodes={partNodes}
                 onRefresh={() => refreshAll(selectedPartId)}
                 onSelectForCompare={() => setCockpitTab("compare")}
+                onOpenOperatorManager={() => setOperatorModalOpen(true)}
                 onToast={toast}
               />
             )}
@@ -424,10 +470,22 @@ export default function App() {
             <div style={{ fontSize: 24, fontWeight: 800, color: "var(--accent)", marginBottom: 8 }}>
               松开即可本地离线导入
             </div>
-            <div className="muted">支持 .stl 网格零件 / .step 重建模型（100% 离线解析与 3D 检视）</div>
+            <div className="muted">支持 .stl 网格零件 / .step 重建模型 / .py 与 .oppack.zip 新算子包（100% 离线热加载）</div>
           </div>
         </div>
       )}
+
+      <OperatorManagerModal
+        open={operatorModalOpen}
+        health={health}
+        operators={operators}
+        busy={effectiveBusy}
+        restartingEngine={restartingEngine}
+        onClose={() => setOperatorModalOpen(false)}
+        onOperatorsChanged={() => refreshAll(selectedPartId)}
+        onRestartEngine={handleRestartEngine}
+        onToast={toast}
+      />
 
       <QualityReportModal
         open={reportModalOpen}

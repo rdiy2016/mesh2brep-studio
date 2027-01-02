@@ -135,8 +135,8 @@ def _summarize_seg_regions(seg: Any) -> list[dict[str, Any]]:
     return out
 
 
-def wave6_pass_specs() -> list[dict[str, Any]]:
-    """Live declarative pass specs for Stage 1, DiffGlobFit and Stage 2 AtomicPasses."""
+def wave6_pass_specs(operator_registry: Any | None = None) -> list[dict[str, Any]]:
+    """Live declarative pass specs for Stage 1, DiffGlobFit and Stage 2 AtomicPasses (+ enabled user operator packs)."""
     from .wave6.v2_brep.passes import create_default_v2_registry
     from .wave6.v2_seg.passes import create_default_seg_registry
 
@@ -146,17 +146,27 @@ def wave6_pass_specs() -> list[dict[str, Any]]:
             "category": "seg_normal_filter",
             "version": "1.0.0",
             "priority": 5,
+            "source": "builtin",
             "target_features": ["has_torus", "has_cylinder", "has_cone", "has_sphere"],
         }
     ]
     seg_reg = create_default_seg_registry()
+    builtin_seg_names = {str(sp.get("name", "")) for sp in seg_reg.list_specs()}
+    if operator_registry is not None and operator_registry.has_enabled_seg_hooks():
+        try:
+            operator_registry.apply_to_seg_registry(seg_reg)
+        except Exception:
+            pass
     for sp in seg_reg.list_specs():
+        nm = str(sp.get("name", ""))
         specs.append(
             {
-                "name": str(sp.get("name", "")),
+                "name": nm,
                 "category": str(sp.get("category", "seg_custom")),
                 "version": str(sp.get("version", "1.0.0")),
                 "priority": int(sp.get("priority", 10)),
+                "phase": sp.get("phase", ""),
+                "source": "builtin" if nm in builtin_seg_names else "operator_pack",
                 "target_features": list(sp.get("target_features") or []),
             }
         )
@@ -168,6 +178,7 @@ def wave6_pass_specs() -> list[dict[str, Any]]:
                 "category": "plane_simplify",
                 "version": "2.0.0-cpu",
                 "priority": 105,
+                "source": "builtin",
                 "target_features": [
                     "has_plane",
                     "has_cylinder",
@@ -183,6 +194,7 @@ def wave6_pass_specs() -> list[dict[str, Any]]:
                 "category": "plane_simplify",
                 "version": "6.2.0",
                 "priority": 110,
+                "source": "builtin",
                 "target_features": [
                     "has_plane",
                     "has_cylinder",
@@ -194,14 +206,22 @@ def wave6_pass_specs() -> list[dict[str, Any]]:
         ]
     )
     v2_reg = create_default_v2_registry()
+    builtin_v2_names = {str(sp.get("name", "")) for sp in v2_reg.list_specs()}
+    if operator_registry is not None and operator_registry.has_enabled_v2_hooks():
+        try:
+            operator_registry.apply_to_v2_registry(v2_reg)
+        except Exception:
+            pass
     for sp in v2_reg.list_specs():
+        nm = str(sp.get("name", ""))
         specs.append(
             {
-                "name": str(sp.get("name", "")),
+                "name": nm,
                 "category": str(sp.get("category", "custom")),
                 "version": str(sp.get("version", "6.2.0")),
                 "priority": 100 + int(sp.get("priority", 50)),
                 "phase": sp.get("phase", ""),
+                "source": "builtin" if nm in builtin_v2_names else "operator_pack",
                 "target_features": list(sp.get("target_features") or []),
             }
         )
@@ -212,6 +232,9 @@ class Wave6Segmenter:
     plugin_id = "wave6_v2_seg"
     code_version = "6.2.0"
 
+    def __init__(self, operator_registry: Any | None = None):
+        self.operator_registry = operator_registry
+
     def run_stage1(
         self,
         stl_path: Path,
@@ -220,7 +243,7 @@ class Wave6Segmenter:
         options: dict[str, Any],
         neural_models: list[dict[str, Any]],
     ) -> Stage1Output:
-        from .wave6.v2_seg import SegConfig, segment_stl
+        from .wave6.v2_seg import SegConfig, create_default_seg_registry, segment_stl
         from .wave6.v2_seg.schema import load_neural_priors, save_segmentation
 
         t0 = time.perf_counter()
@@ -236,8 +259,13 @@ class Wave6Segmenter:
         if priors_path and Path(str(priors_path)).exists():
             priors = load_neural_priors(priors_path)
 
+        seg_pass_reg = None
+        if self.operator_registry is not None and self.operator_registry.has_enabled_seg_hooks():
+            seg_pass_reg = create_default_seg_registry()
+            self.operator_registry.apply_to_seg_registry(seg_pass_reg)
+
         cfg = SegConfig(tolerance_mm=tol, fit_budget_mm=fit_budget)
-        seg = segment_stl(stl_path, config=cfg, neural_priors=priors)
+        seg = segment_stl(stl_path, config=cfg, neural_priors=priors, pass_registry=seg_pass_reg)
 
         if callable(cb):
             cb(0.75, f"Stage 1 曲面分割完成（识别 {len(seg.regions)} 个区域），正在保存分割缓存与算子溯源...", "")
@@ -299,6 +327,9 @@ class Wave6Builder:
     plugin_id = "wave6_atomic_brep"
     code_version = "6.3.0"
 
+    def __init__(self, operator_registry: Any | None = None):
+        self.operator_registry = operator_registry
+
     def run_stage2(
         self,
         stl_path: Path,
@@ -309,6 +340,7 @@ class Wave6Builder:
     ) -> Stage2Output:
         from .wave6.diff_globfit_cpu import refine_segmentation_cpu
         from .wave6.v2_brep import BuilderConfig, RegularizerConfig, build_brep, regularize
+        from .wave6.v2_brep.passes import create_default_v2_registry
         from .wave6.v2_seg import SegConfig, segment_stl
         from .wave6.v2_seg.schema import load_segmentation
 
@@ -441,10 +473,16 @@ class Wave6Builder:
                 f"公差 {float(getattr(reg_seg, 'tolerance_mm', tol))} mm",
             )
         step_out = out_dir / f"{stl_path.stem}.step"
+        v2_pass_reg = None
+        if self.operator_registry is not None and self.operator_registry.has_enabled_v2_hooks():
+            v2_pass_reg = create_default_v2_registry()
+            self.operator_registry.apply_to_v2_registry(v2_pass_reg)
         bcfg = BuilderConfig(
             tolerance_mm=float(getattr(reg_seg, "tolerance_mm", tol)),
+            use_cell_partition=bool(options.get("use_cell_partition", True)),
             allow_bspline_freeform=allow_bspline,
             run_safe_unify_on_hybrid=bool(options.get("run_safe_unify_on_hybrid", True)),
+            pass_registry=v2_pass_reg,
         )
         _, breport = build_brep(reg_seg, step_out=step_out, config=bcfg)
         bdict = breport.to_dict() if hasattr(breport, "to_dict") else {}

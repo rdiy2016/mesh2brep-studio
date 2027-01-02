@@ -9,14 +9,71 @@ use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent};
 
 struct EngineState {
-    url: String,
+    url: Mutex<String>,
+    root: PathBuf,
     data_dir: PathBuf,
     child: Mutex<Option<Child>>,
 }
 
 #[tauri::command]
 fn get_engine_url(state: tauri::State<'_, EngineState>) -> String {
-    state.url.clone()
+    state
+        .url
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "http://127.0.0.1:18765".to_string())
+}
+
+fn wait_engine_ready(port: u16, child: &mut Child, timeout_secs: u64) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return true;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    false
+}
+
+#[tauri::command]
+async fn restart_engine(state: tauri::State<'_, EngineState>) -> Result<String, String> {
+    let root = state.root.clone();
+    let data_dir = state.data_dir.clone();
+
+    // 1. Cleanly terminate previous local Python engine child process (UI window stays open!)
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut old_child) = guard.take() {
+            let _ = old_child.kill();
+            let _ = old_child.wait();
+        }
+    }
+
+    // 2. Spawn a fresh Python/OCCT engine on a clean loopback port on a blocking worker thread
+    let (new_url, new_child) = tauri::async_runtime::spawn_blocking(move || {
+        let port = pick_loopback_port();
+        let mut child = spawn_local_engine(port, &root, &data_dir)
+            .ok_or_else(|| "无法启动本地 Python 引擎进程（请检查 python_runtime 或 studio.config.json）".to_string())?;
+        if !wait_engine_ready(port, &mut child, 10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("新引擎进程启动超时，请查看 studio_data/engine_tauri.log".to_string());
+        }
+        Ok::<(String, Child), String>((format!("http://127.0.0.1:{port}"), child))
+    })
+    .await
+    .map_err(|e| format!("重启引擎任务异常: {e}"))??;
+
+    if let Ok(mut guard) = state.child.lock() {
+        *guard = Some(new_child);
+    }
+    if let Ok(mut url_guard) = state.url.lock() {
+        *url_guard = new_url.clone();
+    }
+    Ok(new_url)
 }
 
 #[cfg(target_os = "windows")]
@@ -61,6 +118,9 @@ fn win32_save_file_dialog(suggested_name: &str, ext_hint: &str) -> Option<PathBu
         "step" | "stp" => "STEP CAD 模型 (*.step;*.stp)\0*.step;*.stp\0所有文件 (*.*)\0*.*\0\0",
         "png" => "PNG 四视图截图 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0",
         "json" => "JSON 报告 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
+        "md" => "Markdown 报告 (*.md)\0*.md\0所有文件 (*.*)\0*.*\0\0",
+        "py" => "Python 算子文件 (*.py)\0*.py\0所有文件 (*.*)\0*.*\0\0",
+        "zip" => "算子压缩包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0",
         _ => "所有文件 (*.*)\0*.*\0\0",
     };
     let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
@@ -268,28 +328,19 @@ pub fn run() {
     let data_dir = root.join("studio_data");
     let mut child = spawn_local_engine(port, &root, &data_dir);
     if let Some(ref mut c) = child {
-        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
-                break;
-            }
-            if let Ok(Some(_)) = c.try_wait() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
+        let _ = wait_engine_ready(port, c, 6);
     }
 
     let state = EngineState {
-        url: format!("http://127.0.0.1:{port}"),
+        url: Mutex::new(format!("http://127.0.0.1:{port}")),
+        root,
         data_dir,
         child: Mutex::new(child),
     };
 
     let app = tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_engine_url, export_file_dialog])
+        .invoke_handler(tauri::generate_handler![get_engine_url, export_file_dialog, restart_engine])
         .build(tauri::generate_context!())
         .expect("error while building Mesh2BRep Studio");
 

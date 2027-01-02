@@ -59,7 +59,7 @@ python -m unittest discover -s engine/tests -v
 - `engine/tests/`：212 项覆盖 Stage 1/2/3 原子算子、SO(3) 不变量、事务回滚、质量报告与 HTTP/MCP 接口的自动化测试；
 - `frontend/`：React + TypeScript + Three.js 离线前端（简洁重建模式 + AI 调试与视觉认证驾驶舱）；
 - `src-tauri/`：Tauri v2 轻量跨平台原生桌面壳；
-- `docs/`：[系统架构](./docs/ARCHITECTURE.md)、[AtomicPass 算子开发与三级回归指南](./docs/ATOMIC_PASS_GUIDE.md)、[工程墓碑防踩坑录](./docs/TOMBSTONES.md)、[12 小时多路 Codex 算子优化实录](./docs/CODEX_12H_OPTIMIZATION_REPORT.md)。
+- `docs/`：[系统架构](./docs/ARCHITECTURE.md)、[AtomicPass 算子开发与三级回归指南](./docs/ATOMIC_PASS_GUIDE.md)、[算子改进报告规范 v1](./docs/OPERATOR_REPORT_SPEC.md)、[工程墓碑防踩坑录](./docs/TOMBSTONES.md)、[12 小时多路 Codex 算子优化实录](./docs/CODEX_12H_OPTIMIZATION_REPORT.md)、[3 小时多路 AGY 算子优化实录](./docs/AGY_3H_OPTIMIZATION_REPORT.md)。
 
 ---
 

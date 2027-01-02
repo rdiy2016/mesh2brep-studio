@@ -39,6 +39,7 @@ from . import __version__
 from .builtin_pipeline import StudioEngine
 from .geometry_io import occt_available, pil_available
 from .job_manager import JobManager
+from .operator_report import default_operator_report_template, validate_operator_report
 from .protocol import SURFACE_TYPES
 from .synthetic_bench import generate_public_benchmark_suite
 
@@ -135,6 +136,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             eng = self.server.engine
 
             if path == "/api/health":
+                ops = eng.operators.list_operators()
+                enabled_ops = [o for o in ops if o.get("enabled") and o.get("exists")]
                 self._send_json({
                     "ok": True,
                     "app": "Mesh2BRep Studio",
@@ -143,6 +146,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "offline_only": True,
                     "bind_host": "127.0.0.1",
                     "port": self.server.server_port,
+                    "engine_pid": os.getpid(),
+                    "engine_started_at": eng.engine_started_at,
+                    "reload_generation": eng.operators.reload_generation,
+                    "operator_pack_count": len(ops),
+                    "enabled_operator_pack_count": len(enabled_ops),
+                    "operator_fingerprint": eng.operators.active_fingerprint(),
                     "occt_available": occt_available(),
                     "pil_available": pil_available(),
                     "active_solver": eng.active_solver_name(),
@@ -187,6 +196,31 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/passes":
                 self._send_json({"passes": eng.list_registered_passes()})
+                return
+
+            if path == "/api/operators":
+                self._send_json({
+                    "operators": eng.operators.list_operators(),
+                    "reload_generation": eng.operators.reload_generation,
+                    "active_fingerprint": eng.operators.active_fingerprint(),
+                })
+                return
+
+            if path == "/api/operators/report-template":
+                op_name = (qs.get("operator_name") or ["pass_custom_operator"])[0]
+                stage = (qs.get("stage") or ["stage2_brep"])[0]
+                vmode = (qs.get("visual_mode") or ["public_images"])[0]
+                md = default_operator_report_template(
+                    operator_name=op_name,
+                    stage=stage,
+                    visual_mode=vmode,
+                )
+                self._send_json({"filename": "OPERATOR_REPORT.md", "markdown": md})
+                return
+
+            if path.startswith("/api/operators/") and path.endswith("/report"):
+                oid = urllib.parse.unquote(path.split("/")[3])
+                self._send_json(eng.operators.get_operator_report(oid))
                 return
 
             if path == "/api/jobs/status":
@@ -252,10 +286,53 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         f.write(chunk)
                         remaining -= len(chunk)
 
-                if kind == "model" or dest.suffix.lower() in (".zip", ".onnx", ".pt", ".pth", ".safetensors"):
+                if kind == "operator" or dest.suffix.lower() == ".py" or dest.name.lower().endswith(".oppack.zip"):
+                    entry = eng.operators.install_from_path(dest)
+                    self.server.jobs.emit(
+                        "算子",
+                        f"已导入并热加载算子包：{entry['display_name']} (v{entry['version']})",
+                        level="success",
+                        detail=f"阶段={entry['stage']} · 算子数={len(entry.get('provided_passes') or [])} · 无需重启软件",
+                    )
+                    self._send_json({
+                        "kind": "operator",
+                        "operator": entry,
+                        "operators": eng.operators.list_operators(),
+                    })
+                elif kind == "model" or dest.suffix.lower() in (".onnx", ".pt", ".pth", ".safetensors"):
                     role = (qs.get("role") or ["custom"])[0]
                     entry = eng.models.install_from_path(dest, role=role)
                     self._send_json({"kind": "model", "model": entry})
+                elif dest.suffix.lower() == ".zip":
+                    # Auto-detect whether a generic .zip is an operator pack or a neural model pack
+                    import zipfile as _zf
+                    is_op_zip = False
+                    try:
+                        with _zf.ZipFile(dest, "r") as z:
+                            names = [n.lower() for n in z.namelist()]
+                            is_op_zip = any(
+                                n.endswith("operator_pack.json") or n.endswith(".py")
+                                for n in names
+                            )
+                    except Exception:
+                        is_op_zip = False
+                    if is_op_zip:
+                        entry = eng.operators.install_from_path(dest)
+                        self.server.jobs.emit(
+                            "算子",
+                            f"已导入并热加载算子包：{entry['display_name']} (v{entry['version']})",
+                            level="success",
+                            detail=f"阶段={entry['stage']} · 算子数={len(entry.get('provided_passes') or [])} · 无需重启软件",
+                        )
+                        self._send_json({
+                            "kind": "operator",
+                            "operator": entry,
+                            "operators": eng.operators.list_operators(),
+                        })
+                    else:
+                        role = (qs.get("role") or ["custom"])[0]
+                        entry = eng.models.install_from_path(dest, role=role)
+                        self._send_json({"kind": "model", "model": entry})
                 elif kind == "step" or dest.suffix.lower() in (".step", ".stp"):
                     pid = (qs.get("part_id") or [""])[0]
                     lbl = (qs.get("label") or [dest.stem])[0]
@@ -414,6 +491,63 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if path == "/api/operators/install-path":
+                entry = eng.operators.install_from_path(
+                    Path(str(body.get("path") or "")),
+                    display_name=str(body.get("name") or ""),
+                    enable=bool(body.get("enable", True)),
+                )
+                self.server.jobs.emit(
+                    "算子",
+                    f"已安装并热加载算子包：{entry['display_name']}",
+                    level="success",
+                    detail=f"阶段={entry['stage']} · 算子数={len(entry.get('provided_passes') or [])}",
+                )
+                self._send_json({"operator": entry, "operators": eng.operators.list_operators()})
+                return
+
+            if path.startswith("/api/operators/") and path.endswith("/toggle"):
+                oid = urllib.parse.unquote(path.split("/")[3])
+                op = eng.operators.toggle_operator(oid, bool(body.get("enabled", True)))
+                self.server.jobs.emit(
+                    "算子",
+                    f"已{'启用' if op['enabled'] else '禁用'}算子包并热重载：{op['display_name']}",
+                    level="info",
+                )
+                self._send_json({"operator": op, "operators": eng.operators.list_operators()})
+                return
+
+            if path == "/api/operators/reload":
+                res = eng.operators.reload_all()
+                self.server.jobs.emit(
+                    "算子",
+                    f"已完成算子热重载（第 {res['reload_generation']} 代，已激活 {res['loaded_count']} 个算子包）",
+                    level="warn" if res.get("errors") else "success",
+                )
+                self._send_json({**res, "operators": eng.operators.list_operators(), "passes": eng.list_registered_passes()})
+                return
+
+            if path == "/api/operators/validate-report":
+                md_text = str(body.get("markdown") or "")
+                res = validate_operator_report(md_text)
+                self._send_json(res)
+                return
+
+            if path == "/api/engine/reload":
+                snap = self.server.jobs.get_snapshot(since_id=0)
+                if snap.get("active_job") and snap["active_job"].get("status") == "running":
+                    self._send_json({"error": "当前有重建任务正在运行，请等待完成后再重载引擎"}, 409)
+                    return
+                res = eng.reload_engine_modules()
+                self.server.jobs.emit(
+                    "系统",
+                    f"引擎核心算子与扩展包已热重载（无需重启软件 · PID={os.getpid()}）",
+                    level="success",
+                    detail=f"重载核心模块 {res['reloaded_core_modules']} 个 · 激活算子包 {res['loaded_count']} 个 · 活跃算子 {res['passes_count']} 个",
+                )
+                self._send_json({"ok": True, "engine_pid": os.getpid(), **res})
+                return
+
             if path == "/api/storage/cleanup":
                 res = eng.db.cleanup_unpinned_nodes()
                 self._send_json(res)
@@ -448,6 +582,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 mid = path.split("/")[3]
                 eng.models.delete_model(mid)
                 self._send_json({"ok": True, "models": eng.models.list_models()})
+                return
+            if path.startswith("/api/operators/"):
+                oid = urllib.parse.unquote(path.split("/")[3])
+                eng.operators.delete_operator(oid)
+                self.server.jobs.emit("算子", f"已卸载算子包并热重载：{oid}", level="info")
+                self._send_json({"ok": True, "operators": eng.operators.list_operators()})
                 return
             if path.startswith("/api/parts/"):
                 pid = urllib.parse.unquote(path.split("/")[3])

@@ -1,4 +1,16 @@
-import type { FactNode, HealthInfo, JobsSnapshot, MeshPayload, NeuralModelPack, PartRecord, QualityReport, VisualTicket } from "./types";
+import type {
+  FactNode,
+  HealthInfo,
+  JobsSnapshot,
+  MeshPayload,
+  NeuralModelPack,
+  OperatorPack,
+  OperatorReportPayload,
+  OperatorReportValidation,
+  PartRecord,
+  QualityReport,
+  VisualTicket,
+} from "./types";
 
 let ENGINE_BASE = "http://127.0.0.1:18765";
 
@@ -26,6 +38,59 @@ export async function initEngineBase(): Promise<string> {
 
 export function getEngineBase(): string {
   return ENGINE_BASE;
+}
+
+export function setEngineBase(url: string): void {
+  if (url && url.startsWith("http://127.0.0.1:")) {
+    ENGINE_BASE = url;
+  }
+}
+
+export async function restartLocalEngine(): Promise<{ mode: "tauri_process_restart" | "in_process_reload"; url: string; detail: string }> {
+  const w = window as any;
+  const invokeFn = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+
+  // 1. Inside Tauri v2 desktop app: terminate old Python child process and spawn a fresh one WITHOUT closing the window!
+  if (typeof invokeFn === "function") {
+    const newUrl: string = await invokeFn("restart_engine");
+    if (newUrl && newUrl.startsWith("http://127.0.0.1:")) {
+      ENGINE_BASE = newUrl;
+    }
+    // Wait briefly until /api/health responds cleanly on the new port
+    let lastErr = "";
+    for (let i = 0; i < 20; i++) {
+      try {
+        const h = await reqJson<HealthInfo>("/api/health");
+        return {
+          mode: "tauri_process_restart",
+          url: ENGINE_BASE,
+          detail: `全新本地引擎进程就绪（PID=${h.engine_pid ?? "?"} · 端口 ${h.port} · 已加载 ${h.enabled_operator_pack_count ?? 0} 个算子包）`,
+        };
+      } catch (e: any) {
+        lastErr = e?.message || String(e);
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    throw new Error(`新引擎启动后健康检查失败: ${lastErr}`);
+  }
+
+  // 2. Browser-served fallback: hot-reload core pass modules + all imported operator packs in place
+  const res = await reqJson<{
+    ok: boolean;
+    engine_pid: number;
+    loaded_count: number;
+    reloaded_core_modules: number;
+    passes_count: number;
+  }>("/api/engine/reload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  return {
+    mode: "in_process_reload",
+    url: ENGINE_BASE,
+    detail: `已热重载引擎核心模块 (${res.reloaded_core_modules}) 与 ${res.loaded_count} 个外部算子包（PID=${res.engine_pid}，无需关闭页面）`,
+  };
 }
 
 export function fileUrl(absPath: string, download = false): string {
@@ -95,7 +160,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stl_path }),
     }),
-  uploadFile: async (file: File, kind: "stl" | "step" | "model", extra?: Record<string, string>) => {
+  uploadFile: async (file: File, kind: "stl" | "step" | "model" | "operator", extra?: Record<string, string>) => {
     const q = new URLSearchParams({ kind, filename: file.name, ...(extra || {}) });
     const buf = await file.arrayBuffer();
     const res = await fetch(`${ENGINE_BASE}/api/upload?${q.toString()}`, {
@@ -209,11 +274,52 @@ export const api = {
         category: string;
         version: string;
         priority: number;
+        phase?: string;
+        source?: "builtin" | "operator_pack" | string;
         target_features: string[];
         matched_part_ids: string[];
         matched_count: number;
       }[];
     }>("/api/passes"),
+  listOperators: () =>
+    reqJson<{ operators: OperatorPack[]; reload_generation: number; active_fingerprint: string }>("/api/operators"),
+  toggleOperator: (op_id: string, enabled: boolean) =>
+    reqJson<{ operator: OperatorPack; operators: OperatorPack[] }>(
+      `/api/operators/${encodeURIComponent(op_id)}/toggle`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  deleteOperator: (op_id: string) =>
+    reqJson<{ ok: boolean; operators: OperatorPack[] }>(`/api/operators/${encodeURIComponent(op_id)}`, {
+      method: "DELETE",
+    }),
+  reloadOperators: () =>
+    reqJson<{
+      reload_generation: number;
+      loaded_count: number;
+      errors: { id: string; name: string; error: string }[];
+      active_fingerprint: string;
+      operators: OperatorPack[];
+    }>("/api/operators/reload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }),
+  getOperatorReport: (op_id: string) =>
+    reqJson<OperatorReportPayload>(`/api/operators/${encodeURIComponent(op_id)}/report`),
+  getOperatorReportTemplate: (visual_mode: "public_images" | "redacted_private_with_synthetic_proof" = "public_images") =>
+    reqJson<{ filename: string; markdown: string }>(
+      `/api/operators/report-template?visual_mode=${encodeURIComponent(visual_mode)}`
+    ),
+  validateOperatorReport: (markdown: string) =>
+    reqJson<OperatorReportValidation>("/api/operators/validate-report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markdown }),
+    }),
   impactRerun: (payload: { pass_name?: string; feature_tag?: string; dry_run?: boolean; label?: string }) =>
     reqJson<{
       dry_run: boolean;

@@ -96,3 +96,14 @@ def register_passes(registry) -> None:
    - 自动筛选知识谱系里命中该算子或特征指纹的零件，**跳过所有无关零件**，且直接复用新鲜的 Stage 1 分割缓存。
 3. **L3 · 合入主干前全量 Bench 门禁（PR 合并前跑 1 次）**
    - 专门防范“Guard 条件写宽误命中无辜零件”的隐蔽回归。
+
+---
+
+## 5. 社区算子热分发（`.py` / `.oppack.zip`）与算子改进报告规范
+
+- **旧版客户端免重装热导入**：
+  - 将新算子导出 `register_seg_passes(registry)`（Stage 1）或 `register_v2_passes(registry)`（Stage 2），可直接作为单个 `.py` 或打成标准 `.oppack.zip`（含 `operator_pack.json` + 算子 `.py` + `OPERATOR_REPORT.md` + 可选 `images/*.png`）分发。
+  - 用户在软件顶部点 **「⚛️ 算子库」** 或直接拖入窗口即可离线导入并**即时热重载生效**，无需重新下载安装包或重启软件；如需彻底清空 Python/OCCT 进程缓存，点顶部 **「⚡ 重启引擎」** 即可在不关闭软件窗口的情况下单独重启后台引擎。
+- **算子改进报告格式要求**：
+  - 每次提交新算子 PR 或发布 `.oppack.zip`，须随附符合 [`docs/OPERATOR_REPORT_SPEC.md`](./OPERATOR_REPORT_SPEC.md) 的 `OPERATOR_REPORT.md`（支持公开含图模式 `public_images` 与涉密脱敏无图模式 `redacted_private_with_synthetic_proof`）。
+  - 离线校验命令：`python -m engine.cli validate-report OPERATOR_REPORT.md`。

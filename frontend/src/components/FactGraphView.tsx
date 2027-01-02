@@ -7,6 +7,7 @@ interface Props {
   nodes: FactNode[];
   onRefresh: () => void;
   onSelectForCompare: () => void;
+  onOpenOperatorManager?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -15,6 +16,8 @@ interface PassSpec {
   category: string;
   version: string;
   priority: number;
+  phase?: string;
+  source?: string;
   target_features: string[];
   matched_part_ids: string[];
   matched_count: number;
@@ -54,7 +57,7 @@ function summarizeParamInline(params: Record<string, any> | undefined): string {
   return parts.join(" · ");
 }
 
-export const FactGraphView: React.FC<Props> = ({ part, nodes, onRefresh, onSelectForCompare, onToast }) => {
+export const FactGraphView: React.FC<Props> = ({ part, nodes, onRefresh, onSelectForCompare, onOpenOperatorManager, onToast }) => {
   const [stepPath, setStepPath] = useState("");
   const [evalPath, setEvalPath] = useState("");
   const [impLabel, setImpLabel] = useState("外部候选 STEP (如 Wave 2 / Wave 3)");
@@ -581,9 +584,16 @@ export const FactGraphView: React.FC<Props> = ({ part, nodes, onRefresh, onSelec
         <div className="card">
           <div className="card-hd">
             <h3>⚛️ 原子算子流水线（AtomicPass）&amp; L2 特征路由定向回归</h3>
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              改了某条规则不必重跑整个 Bench：点对应算子仅重跑知识谱系里命中该算子的零件（自动复用 Stage 1 缓存）！
-            </span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+              {onOpenOperatorManager && (
+                <button className="purple" onClick={onOpenOperatorManager}>
+                  + 导入 / 管理新算子包
+                </button>
+              )}
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                改了某条规则不必重跑整个 Bench：点对应算子仅重跑知识谱系里命中该算子的零件（自动复用 Stage 1 缓存）！
+              </span>
+            </div>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {passes.map((sp) => (
@@ -604,6 +614,7 @@ export const FactGraphView: React.FC<Props> = ({ part, nodes, onRefresh, onSelec
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <span className="badge mono">P{sp.priority}</span>
                   <strong className="mono" style={{ fontSize: 12 }}>{sp.name}</strong>
+                  {sp.source === "operator_pack" && <span className="badge green">外部热导入</span>}
                   <span className="badge purple">{sp.category}</span>
                   {sp.target_features.map((ft) => (
                     <button
